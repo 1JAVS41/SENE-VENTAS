@@ -1,0 +1,98 @@
+name: Compilar APK SENE VENTAS
+on:
+  push:
+    branches: [main, sene-ventas-rebuild, fix/ventas-compile-approved-knowledge]
+  pull_request:
+    branches: [main, sene-ventas-rebuild]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validar sintaxis de SERVER-SENE
+        run: node --input-type=module --check < server-sene/worker.js
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Preparar firma permanente (si está configurada)
+        env:
+          VENTAS_KEYSTORE_BASE64: ${{ secrets.VENTAS_KEYSTORE_BASE64 }}
+          VENTAS_STORE_PASSWORD: ${{ secrets.VENTAS_STORE_PASSWORD }}
+          VENTAS_KEY_ALIAS: ${{ secrets.VENTAS_KEY_ALIAS }}
+          VENTAS_KEY_PASSWORD: ${{ secrets.VENTAS_KEY_PASSWORD }}
+        run: |
+          if [ -n "$VENTAS_KEYSTORE_BASE64" ] && [ -n "$VENTAS_STORE_PASSWORD" ] && [ -n "$VENTAS_KEY_ALIAS" ] && [ -n "$VENTAS_KEY_PASSWORD" ]; then
+            echo "$VENTAS_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/sene-ventas-signing.jks"
+            test -s "$RUNNER_TEMP/sene-ventas-signing.jks"
+            chmod 600 "$RUNNER_TEMP/sene-ventas-signing.jks"
+            printf '%s' "$VENTAS_STORE_PASSWORD" > "$RUNNER_TEMP/ventas-store.pass"
+            printf '%s' "$VENTAS_KEY_PASSWORD" > "$RUNNER_TEMP/ventas-key.pass"
+            chmod 600 "$RUNNER_TEMP/ventas-store.pass" "$RUNNER_TEMP/ventas-key.pass"
+            echo "VENTAS_KEYSTORE_PATH=$RUNNER_TEMP/sene-ventas-signing.jks" >> "$GITHUB_ENV"
+            echo "VENTAS_STORE_PASS_FILE=$RUNNER_TEMP/ventas-store.pass" >> "$GITHUB_ENV"
+            echo "VENTAS_KEY_PASS_FILE=$RUNNER_TEMP/ventas-key.pass" >> "$GITHUB_ENV"
+            echo "VENTAS_KEY_ALIAS=$VENTAS_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "VENTAS_STABLE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "Firma permanente configurada."
+          else
+            echo "VENTAS_STABLE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "::warning::No hay firma permanente. La APK resultante es SOLO de compilación y NO debe instalarse."
+          fi
+      - name: Localizar Android SDK y sdkmanager
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          SDKMANAGER="$(find "$SDK_ROOT" /usr/local/lib/android/sdk -type f -name sdkmanager 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "No se encontró sdkmanager. Directorios SDK disponibles:"
+            ls -la "$SDK_ROOT" || true
+            find /usr/local/lib/android -maxdepth 4 -type d 2>/dev/null | head -80 || true
+            exit 1
+          fi
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          "$SDKMANAGER" --version
+      - name: Instalar plataforma y herramientas Android
+        run: |
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+      - name: Instalar Gradle 8.9
+        run: |
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /tmp
+          echo "/tmp/gradle-8.9/bin" >> "$GITHUB_PATH"
+      - name: Verificar Gradle
+        run: gradle --version
+      # A10: se compila release (sin depuración), no debug.
+      - name: Compilar APK
+        run: gradle --no-daemon testDebugUnitTest assembleRelease
+      - name: Preparar APK con nombre oficial
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release-unsigned.apk dist/SENE-VENTAS.apk
+          test -s dist/SENE-VENTAS.apk
+          unzip -t dist/SENE-VENTAS.apk >/dev/null
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          test -x "$BUILD_TOOLS/apksigner"
+          if [ "$VENTAS_STABLE_SIGNING" = "true" ]; then
+            "$BUILD_TOOLS/apksigner" sign --ks "$VENTAS_KEYSTORE_PATH" --ks-key-alias "$VENTAS_KEY_ALIAS" --ks-pass file:"$VENTAS_STORE_PASS_FILE" --key-pass file:"$VENTAS_KEY_PASS_FILE" --out dist/SENE-VENTAS-signed.apk dist/SENE-VENTAS.apk
+            mv dist/SENE-VENTAS-signed.apk dist/SENE-VENTAS.apk
+          fi
+          if [ "$VENTAS_STABLE_SIGNING" = "true" ]; then
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/SENE-VENTAS.apk
+            echo "APK release firmada con la llave permanente configurada."
+          else
+            echo "::warning::APK release SIN firma permanente; NO instalar ni distribuir."
+          fi
+          sha256sum dist/SENE-VENTAS.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SENE-VENTAS
+          path: dist/SENE-VENTAS.apk
+          if-no-files-found: error

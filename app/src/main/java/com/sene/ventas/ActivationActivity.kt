@@ -224,14 +224,18 @@ class ActivationActivity : Activity() {
             val result = try {
                 ActivationApi.createRequest(this, requestType, holderText, phoneText, businessText)
             } catch (_: Exception) {
-                org.json.JSONObject().put("ok", false).put("message", "No se pudo conectar con SERVER-SENE. Revisa tu conexión e inténtalo de nuevo.")
+                org.json.JSONObject().put("ok", false).put("message", "No se pudo conectar con SENE. Revisa tu conexión e inténtalo de nuevo.")
             }
             runOnUiThread {
                 submit.isEnabled = true
                 submit.text = if (intent.getBooleanExtra("force_renewal", false)) "PAGAR MENSUALIDAD · LICENCIA VENCIDA" else "ENVIAR SOLICITUD"
                 if (result.optBoolean("ok")) {
                     val folio = result.optString("folio")
-                    val amount = result.optInt("amount_cents", 10000)
+                    // B4: si el servidor no trae importe, se usa el del
+                    // tipo pedido (nueva/renovación), nunca un importe
+                    // supuesto de otro tipo.
+                    val amount = result.optInt("amount_cents", 0).takeIf { it > 0 }
+                        ?: if (requestType == "renewal") 10000 else 29900
                     val expires = result.optString("request_expires_at")
                     ActivationApi.savePending(this, folio, amount, expires)
                     val amountText = String.format(java.util.Locale.US, "%.2f", amount / 100.0)
@@ -249,7 +253,9 @@ class ActivationActivity : Activity() {
                     countdownHandler.post(countdownTick)
                 } else if (result.optString("error") == "SOLICITUD_ACTIVA" && result.optString("folio").isNotBlank()) {
                     val folio = result.optString("folio")
-                    ActivationApi.savePending(this, folio, result.optInt("amount_cents", 10000), result.optString("expires_at"))
+                    // B4: sin importe del servidor queda 0 (desconocido)
+                    // y el pago no se abre con un enlace supuesto.
+                    ActivationApi.savePending(this, folio, result.optInt("amount_cents", 0), result.optString("expires_at"))
                     pending.visibility = android.view.View.VISIBLE
                     countdownLabel.visibility = android.view.View.VISIBLE
                     updateRequestFormLock()
@@ -261,7 +267,8 @@ class ActivationActivity : Activity() {
                         .setPositiveButton("VER DATOS DE PAGO") { _, _ -> openPayment() }
                         .setNegativeButton("MÁS TARDE", null).show()
                 } else {
-                    val message = result.optString("message", result.optString("error", "No se pudo registrar la solicitud."))
+                    val message = result.optString("message")
+                        .ifBlank { "No se pudo registrar la solicitud. Revisa tu conexión e inténtalo de nuevo." }
                     AlertDialog.Builder(this).setTitle("No se pudo completar")
                         .setMessage(message).setPositiveButton("ENTENDIDO", null).show()
                 }

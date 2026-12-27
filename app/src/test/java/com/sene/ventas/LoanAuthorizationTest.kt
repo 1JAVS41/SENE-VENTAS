@@ -320,9 +320,17 @@ class LoanAuthorizationTest {
         // y su periodo el de esa semana (sábado 05/12, el día de
         // pago que abre el ciclo). Así descuenta en la nómina de
         // este ciclo y no en la semana cerrada.
+        // Integración 2026-12-27: la semana de la solicitud ya se
+        // pagó (cierre 2026-12-05); sin esa evidencia no se mueve.
         val move = EmployeePayroll.authorizedLoanCycle(
             at(2026, Calendar.DECEMBER, 1, 18, 53), payDay,
-            at(2026, Calendar.DECEMBER, 9, 10, 0)
+            at(2026, Calendar.DECEMBER, 9, 10, 0), setOf("2026-12-05")
+        )
+        assertNull(
+            EmployeePayroll.authorizedLoanCycle(
+                at(2026, Calendar.DECEMBER, 1, 18, 53), payDay,
+                at(2026, Calendar.DECEMBER, 9, 10, 0)
+            )
         )
         assertTrue(move != null)
         assertEquals(at(2026, Calendar.DECEMBER, 9, 10, 0), move!!.first)
@@ -332,7 +340,7 @@ class LoanAuthorizationTest {
         // mueve igual, al ciclo que empieza ese domingo.
         val moveBorde = EmployeePayroll.authorizedLoanCycle(
             at(2026, Calendar.DECEMBER, 5, 10, 0), payDay,
-            at(2026, Calendar.DECEMBER, 6, 10, 0)
+            at(2026, Calendar.DECEMBER, 6, 10, 0), setOf("2026-12-05")
         )
         assertTrue(moveBorde != null)
         assertEquals("2026-12-05", moveBorde!!.second)

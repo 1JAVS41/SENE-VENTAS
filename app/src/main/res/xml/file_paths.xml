@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- B20 (auditoría 2026-12-27): compartir archivos acotado. Antes se
+     declaraban la raíz interna y la caché completas; ahora solo la
+     carpeta de documentos externos y una carpeta de caché para
+     compartir. El proveedor no está exportado. -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
  <external-files-path name="documents" path="Documents/" />
- <files-path name="internal_files" path="." />
- <cache-path name="cache_files" path="." />
+ <cache-path name="shared_cache" path="compartidos/" />
 </paths>

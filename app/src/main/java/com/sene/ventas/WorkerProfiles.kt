@@ -96,5 +96,7 @@ object WorkerProfiles {
         val list=items.toMutableList();list[i]=items[i].copy(salt=salt, pinHash=hash)
         return save(c,list)
     }
+    /** Restaura la lista exacta de perfiles (vuelta atrás del TR, M12). */
+    @Synchronized fun restoreAll(c:Context,items:List<Profile>):Boolean=save(c,items)
     fun verify(profile:Profile,pin:String):Boolean=pin.length in 4..8&&pin.all{it.isDigit()}&&digest(profile.salt,pin)==profile.pinHash
 }

@@ -109,4 +109,15 @@ object WorkerScheduleStore {
         }
         return prefs(c).edit().putString(KEY, a.toString()).commit()
     }
+
+    /** Restaura el horario exacto de un trabajador (vuelta atrás del TR, M12). */
+    @Synchronized
+    fun restore(c: Context, employeeId: String, old: Schedule?): Boolean {
+        val resto = all(c).filter { it.employeeId != employeeId }
+        val a = JSONArray()
+        (resto + listOfNotNull(old)).forEach {
+            a.put(JSONObject().put("emp", it.employeeId).put("he", it.entryHour).put("hx", it.exitHour).put("tol", it.toleranceMin))
+        }
+        return prefs(c).edit().putString(KEY, a.toString()).commit()
+    }
 }
