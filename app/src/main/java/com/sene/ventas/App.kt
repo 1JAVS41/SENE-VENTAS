@@ -1807,7 +1807,7 @@ private fun showFreeSaleDialog(){
  }
  dialog.show()
 }
- private fun refresh(){if(!::ticketView.isInitialized)return;val p=Store.products(this);ticketView.removeAllViews();val ticketPairs=ArrayList<Pair<Double,Int>>();if(ticket.isEmpty()&&freeSaleItems.isEmpty())ticketView.addView(TextView(this).apply{text="Ticket vacío";textSize=16f;setTextColor(SENE_MUTED);setPadding(dp(8),dp(8),dp(8),dp(8))});for((c,q) in ticket.toMap()){var product:JSONObject?=null;for(i in 0 until p.length()){val x=p.optJSONObject(i)?:continue;if(x.optString("code")==c){product=x;break}};val x=product?:continue;ticketPairs.add(x.optDouble("price") to q);val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(4),dp(6),dp(4),dp(6))};val name=TextView(this).apply{text=x.optString("name")+"\n"+Store.money(x.optDouble("price"))+" c/u";textSize=13f;setTextColor(SENE_TEXT)};row.addView(name,LinearLayout.LayoutParams(0,-2,1f));val minus=Button(this).apply{text="−";textSize=18f;minWidth=dp(42);setOnClickListener{val n=(ticket[c]?:0)-1;if(n<=0)ticket.remove(c)else ticket[c]=n;refresh();refreshGrid()}};row.addView(minus);row.addView(TextView(this).apply{text=q.toString();textSize=16f;gravity=Gravity.CENTER;setTextColor(SENE_TEXT);setPadding(dp(8),0,dp(8),0)});val plus=Button(this).apply{text="+";textSize=18f;minWidth=dp(42);setOnClickListener{val current=ticket[c]?:0;val stock=x.optInt("stock");if(current>=stock)msg("No puedes agregar más unidades. Stock disponible: $stock")else{ticket[c]=current+1;refresh();refreshGrid()}}};row.addView(plus);ticketView.addView(row);ticketView.addView(View(this).apply{setBackgroundColor(SENE_BORDER)},LinearLayout.LayoutParams(-1,dp(1)))};for(item in freeSaleItems){ticketPairs.add(item.priceCents/100.0 to 1);val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(4),dp(6),dp(4),dp(6))};val name=TextView(this).apply{text=item.name+"\n"+Store.moneyCents(item.priceCents)+" (venta libre)";textSize=13f;setTextColor(SENE_TEXT)};row.addView(name,LinearLayout.LayoutParams(0,-2,1f));val minus=Button(this).apply{text="−";textSize=18f;minWidth=dp(42);setOnClickListener{freeSaleItems.remove(item);refresh()}};row.addView(minus);row.addView(TextView(this).apply{text="1";textSize=16f;gravity=Gravity.CENTER;setTextColor(SENE_TEXT);setPadding(dp(8),0,dp(8),0)});ticketView.addView(row);ticketView.addView(View(this).apply{setBackgroundColor(SENE_BORDER)},LinearLayout.LayoutParams(-1,dp(1)))};val totalCents=ticketTotalCents(ticketPairs);val entered=parseAmount(paid.text.toString());val enteredCents=entered?.let{Store.moneyToCents(it)};val diffCents=(enteredCents?:0L)-totalCents;totalView.text="TOTAL: "+Store.moneyCents(totalCents)+"\n"+if(diffCents>=0)"Cambio a dar: "+Store.moneyCents(diffCents) else "Falta: "+Store.moneyCents(-diffCents);if(::sell.isInitialized){val ready=enteredCents!=null&&enteredCents>=totalCents&&totalCents>0L&&!due();sell.text="COBRAR";sell.background=if(ready)rounded(GREEN_MAIN,14)else rounded(0xFF9E9E9E.toInt(),14);sell.setTextColor(0xFFFFFFFF.toInt());sell.isEnabled=!due();sell.alpha=if(due())0.45f else 1f};if(::paid.isInitialized&&entered!=null)paid.background=rounded(0xFFFFFFFF.toInt(),14,SENE_BORDER);if(::cartTitle.isInitialized)cartTitle.text="CARRITO ("+(ticket.values.sum()+freeSaleItems.size)+")"}
+ private fun refresh(){if(!::ticketView.isInitialized)return;val p=Store.products(this);ticketView.removeAllViews();val ticketPairs=ArrayList<Pair<Double,Int>>();if(ticket.isEmpty()&&freeSaleItems.isEmpty())ticketView.addView(TextView(this).apply{text="Ticket vacío";textSize=16f;setTextColor(SENE_MUTED);setPadding(dp(8),dp(8),dp(8),dp(8))});for((c,q) in ticket.toMap()){var product:JSONObject?=null;for(i in 0 until p.length()){val x=p.optJSONObject(i)?:continue;if(x.optString("code")==c){product=x;break}};val x=product?:continue;ticketPairs.add(x.optDouble("price") to q);val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(4),dp(6),dp(4),dp(6))};val name=TextView(this).apply{text=x.optString("name")+"\n"+Store.money(x.optDouble("price"))+" c/u";textSize=13f;setTextColor(SENE_TEXT)};ProductPhoto.imageView(this,x,44,256)?.let{img->(img.layoutParams as LinearLayout.LayoutParams).apply{width=dp(44);marginEnd=dp(8)};row.addView(img)};row.addView(name,LinearLayout.LayoutParams(0,-2,1f));val minus=Button(this).apply{text="−";textSize=18f;minWidth=dp(42);setOnClickListener{val n=(ticket[c]?:0)-1;if(n<=0)ticket.remove(c)else ticket[c]=n;refresh();refreshGrid()}};row.addView(minus);row.addView(TextView(this).apply{text=q.toString();textSize=16f;gravity=Gravity.CENTER;setTextColor(SENE_TEXT);setPadding(dp(8),0,dp(8),0)});val plus=Button(this).apply{text="+";textSize=18f;minWidth=dp(42);setOnClickListener{val current=ticket[c]?:0;val stock=x.optInt("stock");if(current>=stock)msg("No puedes agregar más unidades. Stock disponible: $stock")else{ticket[c]=current+1;refresh();refreshGrid()}}};row.addView(plus);ticketView.addView(row);ticketView.addView(View(this).apply{setBackgroundColor(SENE_BORDER)},LinearLayout.LayoutParams(-1,dp(1)))};for(item in freeSaleItems){ticketPairs.add(item.priceCents/100.0 to 1);val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(4),dp(6),dp(4),dp(6))};val name=TextView(this).apply{text=item.name+"\n"+Store.moneyCents(item.priceCents)+" (venta libre)";textSize=13f;setTextColor(SENE_TEXT)};row.addView(name,LinearLayout.LayoutParams(0,-2,1f));val minus=Button(this).apply{text="−";textSize=18f;minWidth=dp(42);setOnClickListener{freeSaleItems.remove(item);refresh()}};row.addView(minus);row.addView(TextView(this).apply{text="1";textSize=16f;gravity=Gravity.CENTER;setTextColor(SENE_TEXT);setPadding(dp(8),0,dp(8),0)});ticketView.addView(row);ticketView.addView(View(this).apply{setBackgroundColor(SENE_BORDER)},LinearLayout.LayoutParams(-1,dp(1)))};val totalCents=ticketTotalCents(ticketPairs);val entered=parseAmount(paid.text.toString());val enteredCents=entered?.let{Store.moneyToCents(it)};val diffCents=(enteredCents?:0L)-totalCents;totalView.text="TOTAL: "+Store.moneyCents(totalCents)+"\n"+if(diffCents>=0)"Cambio a dar: "+Store.moneyCents(diffCents) else "Falta: "+Store.moneyCents(-diffCents);if(::sell.isInitialized){val ready=enteredCents!=null&&enteredCents>=totalCents&&totalCents>0L&&!due();sell.text="COBRAR";sell.background=if(ready)rounded(GREEN_MAIN,14)else rounded(0xFF9E9E9E.toInt(),14);sell.setTextColor(0xFFFFFFFF.toInt());sell.isEnabled=!due();sell.alpha=if(due())0.45f else 1f};if(::paid.isInitialized&&entered!=null)paid.background=rounded(0xFFFFFFFF.toInt(),14,SENE_BORDER);if(::cartTitle.isInitialized)cartTitle.text="CARRITO ("+(ticket.values.sum()+freeSaleItems.size)+")"}
 
  private fun refreshChips(){
   if(!::chipsRow.isInitialized)return
@@ -1849,7 +1849,9 @@ private fun showFreeSaleDialog(){
  private fun productCard(item:JSONObject):LinearLayout{
   val card=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(12),dp(12),dp(12));background=GradientDrawable().apply{setColor(0xFFFFFFFF.toInt());cornerRadius=dp(14).toFloat();setStroke(dp(1),SENE_BORDER)}}
   val stock=item.optInt("stock")
-  card.addView(TextView(this).apply{text=item.optString("name").take(1).uppercase();textSize=20f;typeface=Typeface.create("sans-serif",Typeface.BOLD);setTextColor(GREEN_DARK);gravity=Gravity.CENTER;background=rounded(SENE_TINT,40);setPadding(dp(8),dp(10),dp(8),dp(10))})
+  // Foto del producto si tiene; sin foto se ve igual que hoy (la letra).
+  val photoView=ProductPhoto.imageView(this,item,92,256)
+  if(photoView!=null)card.addView(photoView) else card.addView(TextView(this).apply{text=item.optString("name").take(1).uppercase();textSize=20f;typeface=Typeface.create("sans-serif",Typeface.BOLD);setTextColor(GREEN_DARK);gravity=Gravity.CENTER;background=rounded(SENE_TINT,40);setPadding(dp(8),dp(10),dp(8),dp(10))})
   card.addView(TextView(this).apply{text=item.optString("name");textSize=14f;typeface=Typeface.create("sans-serif",Typeface.BOLD);setTextColor(SENE_TEXT);setPadding(0,dp(8),0,dp(2));maxLines=2})
   card.addView(TextView(this).apply{text=Store.money(item.optDouble("price"));textSize=16f;typeface=Typeface.create("sans-serif",Typeface.BOLD);setTextColor(GREEN_MAIN);setPadding(0,0,0,dp(2))})
   card.addView(TextView(this).apply{text=if(stock>0)"Stock: $stock" else "Sin existencia";textSize=12f;setTextColor(if(stock>0)SENE_MUTED else 0xFFB3261E.toInt());setPadding(0,0,0,dp(8))})
@@ -2067,6 +2069,7 @@ private fun showFreeSaleDialog(){
    val item=products.optJSONObject(i)?:continue;total++
    val quantity=item.optInt("stock");if(quantity<=5)low++
    val card=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(14),dp(12),dp(14),dp(12));background=rounded(0xFFFFFFFF.toInt(),15,SENE_BORDER)}
+   ProductPhoto.imageView(this,item,130)?.let{img->(img.layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(9);card.addView(img)}
    card.addView(TextView(this).apply{text=item.optString("name");textSize=16f;setTextColor(SENE_TEXT);typeface=Typeface.create("sans-serif",Typeface.BOLD)})
    card.addView(TextView(this).apply{text="CÓDIGO  "+item.optString("code")+"   •   PRECIO  "+Store.money(item.optDouble("price"));textSize=12f;setTextColor(SENE_MUTED);setPadding(0,dp(5),0,dp(7))})
    card.addView(TextView(this).apply{text="EXISTENCIA:  "+quantity+" "+if(quantity==1)"pieza" else "piezas";textSize=14f;typeface=Typeface.create("sans-serif",Typeface.BOLD);setTextColor(if(quantity<=5)0xFFB3261E.toInt() else 0xFF168B45.toInt());background=rounded(if(quantity<=5)0xFFFFEEEE.toInt() else 0xFFEAF6EF.toInt(),10);setPadding(dp(10),dp(8),dp(10),dp(8))})
@@ -2082,6 +2085,7 @@ private fun showFreeSaleDialog(){
 
 class AgregarInventarioActivity:Activity(){
  private lateinit var code:EditText;private lateinit var name:EditText;private lateinit var price:EditText;private lateinit var qty:EditText;private lateinit var providerPayment:EditText;private lateinit var category:EditText;private lateinit var aisle:EditText;private lateinit var shelf:EditText;private var existing:JSONObject?=null
+ private val photoPicker by lazy{ProductPhotoPicker(this)};private lateinit var photoEditor:ProductPhotoEditor
  // L54 (auditoría 2026-12-07, B26): esta actividad NO tenía puerta propia
  // de licencia: dependía de que MainActivity la hubiera filtrado, así
  // que si la licencia vencía dentro de la sesión se podía seguir
@@ -2092,11 +2096,11 @@ class AgregarInventarioActivity:Activity(){
  override fun onResume(){super.onResume();enforceLicenseGate(this){};if(::deviceClock.isInitialized)clockHandler.post(clockTick)}
  override fun onPause(){clockHandler.removeCallbacks(clockTick);super.onPause()}
  private fun consultProviderInternetTime(forceRefresh:Boolean=false){internetClock.text="Hora de Internet: consultando…";Thread{val value=if(forceRefresh)InternetTimeCache.refreshNow(this){internetTimeMillis()}else InternetTimeCache.currentTimeMillis(this){internetTimeMillis()};val text=value?.let{SimpleDateFormat("dd/MM/yyyy HH:mm:ss",Locale("es","MX")).format(Date(it))}?: "No disponible";runOnUiThread{if(::internetClock.isInitialized)internetClock.text="Hora de Internet: "+text}}.start()}
- private fun draw(){val v=page("Agregar Inventario - Llegó proveedor");deviceClock=txt("Hora del celular: "+stamp(),14f);internetClock=txt("Hora de Internet: consultando…",14f);v.addView(deviceClock);v.addView(internetClock);v.addView(txt("CAJA DISPONIBLE: "+Store.money(Store.cashBalance(this)),17f));v.addView(button("ACTUALIZAR HORA DE INTERNET",false){consultProviderInternetTime(true)});code=input("Escanea o escribe código");name=input("Descripción del producto");price=input("Precio de venta $",true);qty=input("¿Cuántos llegaron del proveedor?",true);providerPayment=input("¿Cuánto pagarás al proveedor? $",true);category=input("Categoría (opcional, ej. Bebidas)");aisle=input("Pasillo (opcional)");shelf=input("Número de estante (opcional)",true);v.addView(code);v.addView(button("ESCANEAR CÓDIGO"){openScanner()});v.addView(button("Buscar producto",false){find()});v.addView(name);v.addView(price);v.addView(qty);v.addView(providerPayment);v.addView(category);v.addView(aisle);v.addView(shelf);v.addView(txt("El pago se descontará de la caja al guardar. Si no pagarás ahora, escribe 0.",13f));v.addView(button("Continuar y confirmar"){confirm()});v.addView(button("Volver",false){finish()});display(v);consultProviderInternetTime()}
- private fun find(){existing=null;val p=Store.products(this);for(i in 0 until p.length()){val x=p.optJSONObject(i)?:continue;if(x.optString("code")==code.text.toString().trim())existing=x};if(existing!=null){name.setText(existing!!.optString("name"));price.setText(existing!!.optDouble("price").toString());category.setText(existing!!.optString("category"));aisle.setText(existing!!.optString("aisle"));shelf.setText(existing!!.optString("shelf"));price.isEnabled=false;msg("Producto existente. El precio no se puede cambiar.")}else{price.isEnabled=true;name.setText("");price.setText("");category.setText("");aisle.setText("");shelf.setText("");msg("Producto nuevo. Captura descripción y precio.")}}
+ private fun draw(){val v=page("Agregar Inventario - Llegó proveedor");deviceClock=txt("Hora del celular: "+stamp(),14f);internetClock=txt("Hora de Internet: consultando…",14f);v.addView(deviceClock);v.addView(internetClock);v.addView(txt("CAJA DISPONIBLE: "+Store.money(Store.cashBalance(this)),17f));v.addView(button("ACTUALIZAR HORA DE INTERNET",false){consultProviderInternetTime(true)});code=input("Escanea o escribe código");name=input("Descripción del producto");price=input("Precio de venta $",true);qty=input("¿Cuántos llegaron del proveedor?",true);providerPayment=input("¿Cuánto pagarás al proveedor? $",true);category=input("Categoría (opcional, ej. Bebidas)");aisle=input("Pasillo (opcional)");shelf=input("Número de estante (opcional)",true);photoEditor=ProductPhotoEditor(this,photoPicker);v.addView(code);v.addView(button("ESCANEAR CÓDIGO"){openScanner()});v.addView(button("Buscar producto",false){find()});v.addView(name);v.addView(price);v.addView(qty);v.addView(providerPayment);v.addView(category);v.addView(aisle);v.addView(shelf);v.addView(photoEditor);v.addView(txt("El pago se descontará de la caja al guardar. Si no pagarás ahora, escribe 0.",13f));v.addView(button("Continuar y confirmar"){confirm()});v.addView(button("Volver",false){finish()});display(v);consultProviderInternetTime()}
+ private fun find(){existing=null;val p=Store.products(this);for(i in 0 until p.length()){val x=p.optJSONObject(i)?:continue;if(x.optString("code")==code.text.toString().trim())existing=x};if(existing!=null){name.setText(existing!!.optString("name"));price.setText(existing!!.optDouble("price").toString());category.setText(existing!!.optString("category"));aisle.setText(existing!!.optString("aisle"));shelf.setText(existing!!.optString("shelf"));if(!photoEditor.changed)photoEditor.setExisting(existing);price.isEnabled=false;msg("Producto existente. El precio no se puede cambiar.")}else{price.isEnabled=true;name.setText("");price.setText("");category.setText("");aisle.setText("");shelf.setText("");if(!photoEditor.changed)photoEditor.reset();msg("Producto nuevo. Captura descripción y precio.")}}
  private fun confirm(){val q=qty.text.toString().toIntOrNull();val payment=if(providerPayment.text.isBlank())0.0 else parseAmount(providerPayment.text.toString());val cash=Store.cashBalance(this);
-   if(existing==null){val allProducts=Store.products(this);for(i in 0 until allProducts.length()){val x=allProducts.optJSONObject(i)?:continue;if(x.optString("code")==code.text.toString().trim()){existing=x;break}}}
-   if(!SeneSyncCore.isValidProductCode(code.text.toString().trim())||q==null||!SeneSyncCore.isValidQty(q)){msg("Revisa el código y la cantidad (máximo "+SeneSyncCore.MAX_QTY+")");return};if(payment==null||payment<0){msg("Captura un pago válido");return};if(Store.moneyToCents(payment)>Store.moneyToCents(cash)){msg("El pago supera la caja disponible ("+Store.money(cash)+"). No se puede registrar.");return};val priceValue=if(existing==null)parseAmount(price.text.toString()) else null;if(name.text.isBlank()){msg("Captura la descripción del producto");return};if(existing==null&&(priceValue==null||priceValue<=0.0)){msg("Captura un precio mayor que cero");return};val old=existing?.optInt("stock")?:0;val summary="Código: "+code.text+"\nDescripción: "+name.text+"\nPrecio: "+price.text+"\nPasillo: "+aisle.text+"\nEstante: "+shelf.text+"\nStock actual: "+old+"\nCantidad que llegó: "+q+"\nStock nuevo: "+(old+q)+"\n\nPago al proveedor: "+Store.money(payment)+"\nCaja antes del pago: "+Store.money(cash)+"\nCaja después del pago: "+Store.money(cash-payment)+"\n\nASEGÚRATE DE QUE LA CANTIDAD Y EL PAGO SEAN CORRECTOS. ESTA ACCIÓN NO SE PUEDE DESHACER."
+   if(existing==null){val allProducts=Store.products(this);for(i in 0 until allProducts.length()){val x=allProducts.optJSONObject(i)?:continue;if(x.optString("code")==code.text.toString().trim()){existing=x;break}};if(existing!=null&&!photoEditor.changed)photoEditor.setExisting(existing)}
+   if(!SeneSyncCore.isValidProductCode(code.text.toString().trim())||q==null||!SeneSyncCore.isValidQty(q)){msg("Revisa el código y la cantidad (máximo "+SeneSyncCore.MAX_QTY+")");return};if(payment==null||payment<0){msg("Captura un pago válido");return};if(Store.moneyToCents(payment)>Store.moneyToCents(cash)){msg("El pago supera la caja disponible ("+Store.money(cash)+"). No se puede registrar.");return};val priceValue=if(existing==null)parseAmount(price.text.toString()) else null;if(name.text.isBlank()){msg("Captura la descripción del producto");return};if(existing==null&&(priceValue==null||priceValue<=0.0)){msg("Captura un precio mayor que cero");return};val old=existing?.optInt("stock")?:0;val summary="Código: "+code.text+"\nDescripción: "+name.text+"\nPrecio: "+price.text+"\nPasillo: "+aisle.text+"\nEstante: "+shelf.text+"\nStock actual: "+old+"\nCantidad que llegó: "+q+"\nStock nuevo: "+(old+q)+"\n\nPago al proveedor: "+Store.money(payment)+"\nCaja antes del pago: "+Store.money(cash)+"\nCaja después del pago: "+Store.money(cash-payment)+(if(photoEditor.changed)"\nFoto: se guardará el cambio de foto elegido" else "")+"\n\nASEGÚRATE DE QUE LA CANTIDAD Y EL PAGO SEAN CORRECTOS. ESTA ACCIÓN NO SE PUEDE DESHACER."
  AlertDialog.Builder(this).setTitle("Confirmación 1 de 2").setMessage(summary).setPositiveButton("Sí, la cantidad es correcta"){_,_->AlertDialog.Builder(this).setTitle("¿Estás 100% seguro?").setMessage("Última oportunidad para revisar. Si guardas, ya no se puede deshacer.").setPositiveButton("SÍ, GUARDAR - YA REVISÉ"){_,_->save(q,payment,priceValue)}.setNegativeButton("NO, ME EQUIVOQUÉ - REVISAR",null).show()}.setNegativeButton("No, revisar cantidad",null).show()}
  private fun presentCode(products:JSONArray,codeValue:String):Boolean{for(i in 0 until products.length())if(products.optJSONObject(i)?.optString("code")==codeValue)return true;return false}
  private fun save(q:Int,payment:Double,priceValue:Double?){
@@ -2112,12 +2116,15 @@ class AgregarInventarioActivity:Activity(){
    val newCategory=category.text.toString().trim();if(newCategory.isNotBlank())target.put("category",newCategory)
    val newAisle=aisle.text.toString().trim();if(newAisle.isNotBlank())target.put("aisle",newAisle)
    val newShelf=shelf.text.toString().trim();if(newShelf.isNotBlank())target.put("shelf",newShelf)
+   if(!photoEditor.applyTo(this,target)){msg("No se pudo guardar la foto del producto. No se guardó el ingreso.");return}
   }else{
    if(presentCode(p,code.text.toString().trim())){msg("Ese código ya existe. Busca el producto antes de agregar.");return}
    // F-03: se guarda el precio ya validado por parseAmount en confirm(),
    // nunca toDouble() sobre el texto ("100,50" reventaba aquí).
    val price=priceValue?:run{msg("El precio no es válido. No se guardó.");return}
-   p.put(JSONObject().put("code",code.text.toString().trim()).put("name",label).put("price",price).put("stock",q).put("aisle",aisle.text.toString().trim()).put("shelf",shelf.text.toString().trim()).put("category",category.text.toString().trim()))
+   val newProduct=JSONObject().put("code",code.text.toString().trim()).put("name",label).put("price",price).put("stock",q).put("aisle",aisle.text.toString().trim()).put("shelf",shelf.text.toString().trim()).put("category",category.text.toString().trim())
+   if(!photoEditor.applyTo(this,newProduct)){msg("No se pudo guardar la foto del producto. No se guardó el ingreso.");return}
+   p.put(newProduct)
   }
   // El permiso de la carpeta INVENTARIO SENE pertenece al teléfono del patrón.
   // El trabajador debe poder registrar la recepción en su propio dispositivo sin bloquearse por ese permiso.
@@ -2140,7 +2147,7 @@ class AgregarInventarioActivity:Activity(){
   fun inventorySavedOk():Boolean{val reloaded=Store.products(this);if(reloaded.length()!=p.length())return false;for(i in 0 until p.length()){val expected=p.optJSONObject(i)?:return false;val got=reloaded.optJSONObject(i)?:return false;if(got.optString("code")!=expected.optString("code")||got.optInt("stock")!=expected.optInt("stock"))return false};return true}
   if(!inventorySavedOk()){Store.saveProducts(this,p);if(!inventorySavedOk()){msg("No se pudo verificar el inventario guardado. No se registró el pago al proveedor.");return}}
   val savedProduct=(0 until p.length()).mapNotNull{p.optJSONObject(it)}.firstOrNull{it.optString("code")==code.text.toString().trim()}
-  SeneSync.emitInventoryIn(this,code.text.toString().trim(),q,Store.shift(this)?.optString("employeeId").orEmpty(),payment,savedProduct?.optString("name").orEmpty(),savedProduct?.optDouble("price")?:0.0,savedProduct?.optString("category").orEmpty())
+  SeneSync.emitInventoryIn(this,code.text.toString().trim(),q,Store.shift(this)?.optString("employeeId").orEmpty(),payment,savedProduct?.optString("name").orEmpty(),savedProduct?.optDouble("price")?:0.0,savedProduct?.optString("category").orEmpty(),photoEditor.syncPhotoValue())
   val s=Store.shift(this)?:JSONObject()
   val now=System.currentTimeMillis()
   val time=stamp()
@@ -2150,11 +2157,12 @@ class AgregarInventarioActivity:Activity(){
   msg("Ingreso guardado. "+(if(payment>0.0)"Pago descontado de caja: "+Store.money(payment)+" | " else "")+"Caja actual: "+Store.money(Store.cashBalance(this))+" | "+where)
   finish()
 }
- override fun onActivityResult(r:Int,c:Int,d:Intent?){super.onActivityResult(r,c,d);if(r==SCAN_REQUEST&&c==RESULT_OK){val codes=d?.getStringArrayListExtra(SCAN_CODES);if(!codes.isNullOrEmpty()){code.setText(codes.last());find()};return};val x=IntentIntegrator.parseActivityResult(r,c,d);if(x?.contents!=null){code.setText(x.contents);find()}}
+ override fun onActivityResult(r:Int,c:Int,d:Intent?){super.onActivityResult(r,c,d);if(photoPicker.handleResult(r,c,d))return;if(r==SCAN_REQUEST&&c==RESULT_OK){val codes=d?.getStringArrayListExtra(SCAN_CODES);if(!codes.isNullOrEmpty()){code.setText(codes.last());find()};return};val x=IntentIntegrator.parseActivityResult(r,c,d);if(x?.contents!=null){code.setText(x.contents);find()}}
 }
 
 class PatronActivity:FragmentActivity(){
  private var pendingInventorySave=false
+ private val photoPicker by lazy{ProductPhotoPicker(this)}
  override fun onCreate(b:Bundle?){super.onCreate(b);enforceLicenseGate(this){if(intent.getBooleanExtra("authorized_from_home",false)){draw()}else pin{draw()}}}
  private fun adminTag(label:String,sub:String,accent:Int=GREEN_MAIN,action:()->Unit):View {
   val tag=LinearLayout(this).apply{
@@ -2247,24 +2255,39 @@ class PatronActivity:FragmentActivity(){
   val code=input("Código de barras / código del producto");firstInventoryCode=code
   val name=input("Descripción del producto");val qty=input("Cantidad inicial",true);val price=input("Precio de venta $",true)
   val aisle=input("Pasillo (opcional)");val shelf=input("Número de estante (opcional)",true);val category=input("Categoría (opcional, ej. Bebidas)")
-  root.addView(code);root.addView(button("ESCANEAR PRODUCTO"){openScanner()});root.addView(name);root.addView(qty);root.addView(price);root.addView(aisle);root.addView(shelf);root.addView(category)
+  val photoEditor=ProductPhotoEditor(this,photoPicker)
+  root.addView(code);root.addView(button("ESCANEAR PRODUCTO"){openScanner()});root.addView(name);root.addView(qty);root.addView(price);root.addView(aisle);root.addView(shelf);root.addView(category);root.addView(photoEditor)
   val list=LinearLayout(this).apply{orientation=1};val count=txt("Productos agregados: 0",15f);root.addView(count);root.addView(list)
   root.addView(button("AGREGAR PRODUCTO"){
    val q=qty.text.toString().toIntOrNull();val p=parseAmount(price.text.toString())
    if(!SeneSyncCore.isValidProductCode(code.text.toString().trim())||name.text.isBlank()||q==null||q<0||q>SeneSyncCore.MAX_QTY||p==null||p<=0.0){msg("Captura un código válido, descripción, cantidad y un precio mayor que cero");return@button}
    for(i in 0 until firstInventoryItems.length())if(firstInventoryItems.optJSONObject(i)?.optString("code")==code.text.toString().trim()){msg("Ese código ya está en la lista");return@button}
-   firstInventoryItems.put(JSONObject().put("code",code.text.toString().trim()).put("name",name.text.toString().trim()).put("stock",q).put("price",p).put("aisle",aisle.text.toString().trim()).put("shelf",shelf.text.toString().trim()).put("category",category.text.toString().trim()))
+   val newItem=JSONObject().put("code",code.text.toString().trim()).put("name",name.text.toString().trim()).put("stock",q).put("price",p).put("aisle",aisle.text.toString().trim()).put("shelf",shelf.text.toString().trim()).put("category",category.text.toString().trim())
+   photoEditor.syncPhotoValue()?.takeIf{it.isNotEmpty()}?.let{newItem.put("photo",it)}
+   firstInventoryItems.put(newItem)
    val location=listOf(aisle.text.toString().trim().takeIf{it.isNotBlank()}?.let{"Pasillo $it"},shelf.text.toString().trim().takeIf{it.isNotBlank()}?.let{"Estante $it"}).filterNotNull().joinToString(" · ").ifBlank{"Ubicación no indicada"}
    list.addView(txt(code.text.toString()+" | "+name.text.toString()+"\nCantidad: "+q+"   Precio: "+Store.money(p)+"\n"+location,14f));count.text="Productos agregados: "+firstInventoryItems.length()
-   code.setText("");name.setText("");qty.setText("");price.setText("");aisle.setText("");shelf.setText("");category.setText("");code.requestFocus()
+   code.setText("");name.setText("");qty.setText("");price.setText("");aisle.setText("");shelf.setText("");category.setText("");photoEditor.reset();code.requestFocus()
   })
   root.addView(button("GUARDAR INVENTARIO"){
    if(firstInventoryItems.length()==0){msg("Agrega por lo menos un producto antes de guardar");return@button}
    AlertDialog.Builder(this).setTitle("Guardar inventario").setMessage("Se guardarán "+firstInventoryItems.length()+" productos en INVENTARIO SENE con la fecha y hora actuales. ¿Continuar?")
-    .setPositiveButton("GUARDAR"){_,_->try{if(InventoryArchive.save(this,firstInventoryItems)){Store.saveProducts(this,firstInventoryItems);emitFirstInventoryEvents();getSharedPreferences("sene_ventas_local",0).edit().putBoolean("first_inventory_created",true).apply();msg("Inventario guardado correctamente en INVENTARIO SENE");draw()}else msg("No se pudo guardar. Verifica el acceso a INVENTARIO SENE.")}catch(e:Exception){msg("No se pudo guardar. Inténtalo de nuevo.")}}
+    .setPositiveButton("GUARDAR"){_,_->convertFirstInventoryPhotos();try{if(InventoryArchive.save(this,firstInventoryItems)){Store.saveProducts(this,firstInventoryItems);emitFirstInventoryEvents();getSharedPreferences("sene_ventas_local",0).edit().putBoolean("first_inventory_created",true).apply();msg("Inventario guardado correctamente en INVENTARIO SENE");draw()}else msg("No se pudo guardar. Verifica el acceso a INVENTARIO SENE.")}catch(e:Exception){msg("No se pudo guardar. Inténtalo de nuevo.")}}
     .setNegativeButton("Revisar",null).show()
   })
   root.addView(button("VOLVER",false){draw()});display(root)
+ }
+ private fun convertFirstInventoryPhotos(){
+  // Las fotos del primer inventario viajan pendientes en base64 dentro
+  // del renglón; al guardar se pasan a archivo interno y el producto
+  // queda solo con la referencia, como en el resto de la app.
+  for(i in 0 until firstInventoryItems.length()){
+   val item=firstInventoryItems.optJSONObject(i)?:continue
+   val photo=item.optString("photo")
+   if(ProductPhotoCore.isValidPhotoBase64(photo)&&ProductPhoto.saveBase64(this,item.optString("code"),photo)){
+    item.put("photo",ProductPhotoCore.fileNameForCode(item.optString("code")))
+   }
+  }
  }
  private fun saveInventorySnapshot(){try{if(InventoryArchive.save(this,Store.products(this))){msg("Inventario guardado en INVENTARIO SENE");}else{pendingInventorySave=true;AlertDialog.Builder(this).setTitle("Crear carpeta INVENTARIO SENE").setMessage("En el selector, crea una carpeta nueva llamada INVENTARIO SENE, ábrela y selecciónala. Ahí se guardará tu primer inventario y los siguientes TXT.") .setPositiveButton("CREAR / SELECCIONAR CARPETA"){_,_->val pick=Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply{addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)};startActivityForResult(pick,INVENTORY_TREE_REQUEST)}.setNegativeButton("Después",null).show()}}catch(e:Exception){msg("No se pudo guardar el inventario en INVENTARIO SENE. Inténtalo de nuevo.")}}
  private var waitingProductScan=false
@@ -2279,7 +2302,7 @@ class PatronActivity:FragmentActivity(){
   // Stock inicial [EC] SI por producto: fija la existencia en SeneAdmin (no suma).
   for(i in 0 until firstInventoryItems.length()){
    val p=firstInventoryItems.optJSONObject(i)?:continue
-   SeneSync.emitStockInitial(this,p.optString("code"),p.optString("name"),p.optDouble("price"),p.optString("category"),p.optInt("stock"))
+   SeneSync.emitStockInitial(this,p.optString("code"),p.optString("name"),p.optDouble("price"),p.optString("category"),p.optInt("stock"),ProductPhoto.base64ForSync(this,p))
   }
  }
  private fun showProductActions(codeValue:String){
@@ -2289,15 +2312,18 @@ class PatronActivity:FragmentActivity(){
   if(found==null){
    val name=input("Descripción del producto");val price=input("Precio de venta $",true);val stock=input("Existencia inicial",true)
    val aisle=input("Pasillo (opcional)");val shelf=input("Número de estante (opcional)",true);val category=input("Categoría (opcional, ej. Bebidas)")
-   val box=LinearLayout(this).apply{orientation=1;setPadding(dp(18),dp(8),dp(18),dp(8));addView(txt("Código escaneado: "+codeValue));addView(name);addView(price);addView(stock);addView(aisle);addView(shelf);addView(category)}
-   AlertDialog.Builder(this).setTitle("Producto nuevo").setView(box).setPositiveButton("GUARDAR"){_,_->
+   val photoEditor=ProductPhotoEditor(this,photoPicker)
+   val box=LinearLayout(this).apply{orientation=1;setPadding(dp(18),dp(8),dp(18),dp(8));addView(txt("Código escaneado: "+codeValue));addView(name);addView(price);addView(stock);addView(aisle);addView(shelf);addView(category);addView(photoEditor)}
+   AlertDialog.Builder(this).setTitle("Producto nuevo").setView(ScrollView(this).apply{addView(box)}).setPositiveButton("GUARDAR"){_,_->
     val p=parseAmount(price.text.toString());val q=stock.text.toString().toIntOrNull()
     if(!SeneSyncCore.isValidProductCode(codeValue)||name.text.isBlank()||p==null||p<=0.0||q==null||q<0||q>SeneSyncCore.MAX_QTY){msg("Completa descripción, un precio mayor que cero y una existencia válida");return@setPositiveButton}
-    products.put(JSONObject().put("code",codeValue).put("name",name.text.toString().trim()).put("price",p).put("stock",q).put("aisle",aisle.text.toString().trim()).put("shelf",shelf.text.toString().trim()).put("category",category.text.toString().trim()))
+    val newProduct=JSONObject().put("code",codeValue).put("name",name.text.toString().trim()).put("price",p).put("stock",q).put("aisle",aisle.text.toString().trim()).put("shelf",shelf.text.toString().trim()).put("category",category.text.toString().trim())
+    if(!photoEditor.applyTo(this,newProduct)){msg("No se pudo guardar la foto del producto. No se agregó.");return@setPositiveButton}
+    products.put(newProduct)
     Store.saveProducts(this,products);saveInventorySnapshot()
     // A2 (auditoría 2026-12-27): el alta viaja a SeneAdmin como SI
     // (nombre, precio, categoría y existencia inicial).
-    SeneSync.emitStockInitial(this,codeValue,name.text.toString().trim(),p,category.text.toString().trim(),q)
+    SeneSync.emitStockInitial(this,codeValue,name.text.toString().trim(),p,category.text.toString().trim(),q,photoEditor.syncPhotoValue())
     msg("Producto nuevo agregado")
    }.setNegativeButton("Cancelar",null).show()
    return
@@ -2305,14 +2331,15 @@ class PatronActivity:FragmentActivity(){
   val details=found!!
   AlertDialog.Builder(this).setTitle(details.optString("name"))
    .setMessage("Código: "+codeValue+"\nPrecio: "+Store.money(details.optDouble("price"))+"\nExistencia: "+details.optInt("stock"))
-   .setItems(arrayOf("AGREGAR MÁS","QUITAR EXISTENCIA","MODIFICAR PRECIO","MODIFICAR PASILLO / ESTANTE","MODIFICAR CATEGORÍA","ELIMINAR PRODUCTO")){_,which->
+   .setItems(arrayOf("AGREGAR MÁS","QUITAR EXISTENCIA","MODIFICAR PRECIO","MODIFICAR PASILLO / ESTANTE","MODIFICAR CATEGORÍA","FOTO DEL PRODUCTO","ELIMINAR PRODUCTO")){_,which->
     when(which){
      0->adjustStock(codeValue,details,true)
      1->adjustStock(codeValue,details,false)
      2->changeProductPrice(codeValue,details)
      3->changeProductLocation(codeValue,details)
      4->changeProductCategory(codeValue,details)
-     5->deleteProduct(codeValue,details)
+     5->changeProductPhoto(codeValue,details)
+     6->deleteProduct(codeValue,details)
     }
    }.setNegativeButton("Cancelar",null).show()
  }
@@ -2329,6 +2356,26 @@ class PatronActivity:FragmentActivity(){
    for(i in 0 until products.length()){val p=products.optJSONObject(i)?:continue;if(p.optString("code")==codeValue){p.put("category",category.text.toString().trim());break}}
    Store.saveProducts(this,products);saveInventorySnapshot();SeneSync.emitCatalog(this,codeValue,item.optDouble("price"),category.text.toString().trim(),item.optString("name"));msg("Categoría actualizada")
   }.setNegativeButton("Cancelar",null).show()
+ }
+ private fun changeProductPhoto(codeValue:String,item:JSONObject){
+  val photoEditor=ProductPhotoEditor(this,photoPicker,item)
+  val box=LinearLayout(this).apply{orientation=1;setPadding(dp(18),dp(8),dp(18),dp(8));addView(photoEditor)}
+  val scroll=ScrollView(this).apply{addView(box)}
+  AlertDialog.Builder(this).setTitle("Foto del producto").setView(scroll)
+   .setPositiveButton("GUARDAR"){_,_->
+    if(!photoEditor.changed){msg("La foto no cambió");return@setPositiveButton}
+    val products=Store.products(this)
+    var target:JSONObject?=null
+    for(i in 0 until products.length()){val p=products.optJSONObject(i)?:continue;if(p.optString("code")==codeValue){target=p;break}}
+    val found=target
+    if(found==null){msg("El producto ya no existe. No se guardó.");return@setPositiveButton}
+    if(!photoEditor.applyTo(this,found)){msg("No se pudo guardar la foto del producto.");return@setPositiveButton}
+    Store.saveProducts(this,products);saveInventorySnapshot()
+    // MC con FOTO preparado: hoy no viaja (ver SeneSyncCore.PHOTO_SYNC_ENABLED),
+    // el MC de precio/categoría sí viaja igual que siempre.
+    SeneSync.emitCatalog(this,codeValue,found.optDouble("price"),found.optString("category"),found.optString("name"),photoEditor.syncPhotoValue())
+    msg(if(photoEditor.syncPhotoValue()=="") "Foto quitada" else "Foto guardada")
+   }.setNegativeButton("Cancelar",null).show()
  }
  private fun adjustStock(codeValue:String,item:JSONObject,add:Boolean){
   val amount=input(if(add)"Cantidad que deseas agregar" else "Cantidad que deseas quitar",true)
@@ -2374,6 +2421,7 @@ class PatronActivity:FragmentActivity(){
     val kept=JSONArray()
     for(i in 0 until products.length()){val p=products.optJSONObject(i)?:continue;if(p.optString("code")!=codeValue)kept.put(p)}
     Store.saveProducts(this,kept);saveInventorySnapshot()
+    ProductPhoto.deleteForCode(this,codeValue)
     SeneSync.emitProductDeleted(this,codeValue)
     Store.addMove(this,JSONObject().put("time",stamp()).put("text","PRODUCTO ELIMINADO: "+item.optString("name")+" ("+codeValue+")"))
     msg("Producto borrado")
@@ -2410,6 +2458,7 @@ class PatronActivity:FragmentActivity(){
     orientation=LinearLayout.VERTICAL;setPadding(dp(14),dp(12),dp(14),dp(12))
     background=GradientDrawable().apply{setColor(SENE_BG);cornerRadius=dp(14).toFloat();setStroke(dp(1),SENE_BORDER)}
    }
+   ProductPhoto.imageView(this,item,140)?.let{img->(img.layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(9);card.addView(img)}
    card.addView(TextView(this).apply{text=item.optString("name","Producto");textSize=15f;typeface=Typeface.create("sans-serif",Typeface.BOLD);setTextColor(SENE_TEXT)})
    val code=TextView(this).apply{text="CÓDIGO  •  "+item.optString("code","—");textSize=11f;setTextColor(SENE_MUTED);setPadding(0,dp(5),0,dp(8))}
    card.addView(code)
@@ -2452,7 +2501,7 @@ class PatronActivity:FragmentActivity(){
  }
  private fun emitRestoredInventoryEvents(products:JSONArray){
   // Stock inicial [EC] SI por producto: fija la existencia en SeneAdmin (no suma).
-  for(i in 0 until products.length()){val p=products.optJSONObject(i)?:continue;SeneSync.emitStockInitial(this,p.optString("code"),p.optString("name"),p.optDouble("price"),p.optString("category"),p.optInt("stock"))}
+  for(i in 0 until products.length()){val p=products.optJSONObject(i)?:continue;SeneSync.emitStockInitial(this,p.optString("code"),p.optString("name"),p.optDouble("price"),p.optString("category"),p.optInt("stock"),ProductPhoto.base64ForSync(this,p))}
  }
  private fun confirmSelectedInventory(uri:Uri){
   try{
@@ -2497,7 +2546,7 @@ class PatronActivity:FragmentActivity(){
     .setNegativeButton("Cerrar",null).show()
   }
  }
- override fun onActivityResult(r:Int,c:Int,d:Intent?){super.onActivityResult(r,c,d);if(r==SCAN_REQUEST&&c==RESULT_OK){val codes=d?.getStringArrayListExtra(SCAN_CODES);if(!codes.isNullOrEmpty()){if(waitingProductScan){waitingProductScan=false;showProductActions(codes.last())}else firstInventoryCode?.setText(codes.last())};return};if(r==INVENTORY_TREE_REQUEST&&c==RESULT_OK){val tree=d?.data?:return;try{contentResolver.takePersistableUriPermission(tree,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION);getSharedPreferences("sene_ventas_local",0).edit().putString("report_tree_uri",tree.toString()).apply();WorkerProfiles.all(this).forEach{WorkerArchive.ensureProfileFolders(this,it.id,it.name)};if(pendingFirstInventory){pendingFirstInventory=false;firstInventoryScreen()}else if(pendingInventorySave){pendingInventorySave=false;if(InventoryArchive.save(this,Store.products(this)))msg("Primer inventario guardado en INVENTARIO SENE")}else msg("Carpeta INVENTARIO SENE guardada")}catch(e:Exception){msg("No se pudo guardar el acceso a INVENTARIO SENE. Inténtalo de nuevo.")};return};if(r==IMPORT_TREE_REQUEST&&c==RESULT_OK){val tree=d?.data?:return;try{contentResolver.takePersistableUriPermission(tree,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION);getSharedPreferences("sene_ventas_local",0).edit().putString("report_tree_uri",tree.toString()).apply();WorkerProfiles.all(this).forEach{WorkerArchive.ensureProfileFolders(this,it.id,it.name)};loadLatestInventory(tree)}catch(e:Exception){msg("No se pudo abrir la carpeta. Inténtalo de nuevo.")};return};if(r==IMPORT_FILE_REQUEST&&c==RESULT_OK){val uri=d?.data?:return;try{contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)}catch(_:Exception){};confirmSelectedInventory(uri)}}
+ override fun onActivityResult(r:Int,c:Int,d:Intent?){super.onActivityResult(r,c,d);if(photoPicker.handleResult(r,c,d))return;if(r==SCAN_REQUEST&&c==RESULT_OK){val codes=d?.getStringArrayListExtra(SCAN_CODES);if(!codes.isNullOrEmpty()){if(waitingProductScan){waitingProductScan=false;showProductActions(codes.last())}else firstInventoryCode?.setText(codes.last())};return};if(r==INVENTORY_TREE_REQUEST&&c==RESULT_OK){val tree=d?.data?:return;try{contentResolver.takePersistableUriPermission(tree,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION);getSharedPreferences("sene_ventas_local",0).edit().putString("report_tree_uri",tree.toString()).apply();WorkerProfiles.all(this).forEach{WorkerArchive.ensureProfileFolders(this,it.id,it.name)};if(pendingFirstInventory){pendingFirstInventory=false;firstInventoryScreen()}else if(pendingInventorySave){pendingInventorySave=false;if(InventoryArchive.save(this,Store.products(this)))msg("Primer inventario guardado en INVENTARIO SENE")}else msg("Carpeta INVENTARIO SENE guardada")}catch(e:Exception){msg("No se pudo guardar el acceso a INVENTARIO SENE. Inténtalo de nuevo.")};return};if(r==IMPORT_TREE_REQUEST&&c==RESULT_OK){val tree=d?.data?:return;try{contentResolver.takePersistableUriPermission(tree,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION);getSharedPreferences("sene_ventas_local",0).edit().putString("report_tree_uri",tree.toString()).apply();WorkerProfiles.all(this).forEach{WorkerArchive.ensureProfileFolders(this,it.id,it.name)};loadLatestInventory(tree)}catch(e:Exception){msg("No se pudo abrir la carpeta. Inténtalo de nuevo.")};return};if(r==IMPORT_FILE_REQUEST&&c==RESULT_OK){val uri=d?.data?:return;try{contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)}catch(_:Exception){};confirmSelectedInventory(uri)}}
  private fun export(){try{if(InventoryArchive.save(this,Store.products(this)))msg("TXT de inventario guardado en INVENTARIO SENE")else{pendingInventorySave=true;AlertDialog.Builder(this).setTitle("Crear carpeta INVENTARIO SENE").setMessage("Crea una carpeta nueva llamada INVENTARIO SENE, ábrela y selecciónala para guardar el TXT.") .setPositiveButton("CREAR / SELECCIONAR"){_,_->val pick=Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply{addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)};startActivityForResult(pick,INVENTORY_TREE_REQUEST)}.setNegativeButton("Cancelar",null).show()}}catch(e:Exception){msg("No se pudo guardar el TXT. Inténtalo de nuevo.")}}
 }
 

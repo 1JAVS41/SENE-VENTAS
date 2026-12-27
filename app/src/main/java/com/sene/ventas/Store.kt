@@ -45,7 +45,10 @@ object Store {
  fun shift(c:Context)=root(c).optJSONObject("shift")
  fun phone(c:Context)=root(c).optString("phone","")
  fun setPhone(c:Context,p:String):Boolean{ val r=root(c);r.put("phone",p);return put(c,r) }
- fun saveProducts(c:Context,a:JSONArray,saveAsMaster:Boolean=true):Boolean{val r=root(c);r.put("products",a).put("stockUpdatedAt",System.currentTimeMillis());if(saveAsMaster&&shift(c)==null)c.getSharedPreferences(PREF,0).edit().putString("master_products",a.toString()).commit();if(!put(c,r))return false;val back=products(c);if(back.length()!=a.length())return false;for(i in 0 until a.length()){val want=a.optJSONObject(i)?:continue;val got=back.optJSONObject(i)?:return false;if(got.optString("code")!=want.optString("code")||got.optInt("stock")!=want.optInt("stock")||moneyToCents(got.optDouble("price"))!=moneyToCents(want.optDouble("price")))return false};return true}
+ // La foto del producto es solo su referencia en "photo" (el JPEG vive
+ // en un archivo interno, ver ProductPhoto.kt); se verifica al guardar
+ // igual que código, stock y precio. Sin foto, "photo" no existe.
+ fun saveProducts(c:Context,a:JSONArray,saveAsMaster:Boolean=true):Boolean{val r=root(c);r.put("products",a).put("stockUpdatedAt",System.currentTimeMillis());if(saveAsMaster&&shift(c)==null)c.getSharedPreferences(PREF,0).edit().putString("master_products",a.toString()).commit();if(!put(c,r))return false;val back=products(c);if(back.length()!=a.length())return false;for(i in 0 until a.length()){val want=a.optJSONObject(i)?:continue;val got=back.optJSONObject(i)?:return false;if(got.optString("code")!=want.optString("code")||got.optInt("stock")!=want.optInt("stock")||moneyToCents(got.optDouble("price"))!=moneyToCents(want.optDouble("price"))||got.optString("photo")!=want.optString("photo"))return false};return true}
  fun publishMasterProducts(c:Context,a:JSONArray):Boolean=c.getSharedPreferences(PREF,0).edit().putString("master_products",a.toString()).commit()
  fun stockUpdatedAtText(c:Context):String{val ts=root(c).optLong("stockUpdatedAt",0L);return if(ts>0L)java.text.SimpleDateFormat("dd/MM/yyyy HH:mm:ss",java.util.Locale("es","MX")).format(java.util.Date(ts)) else "Sin registro previo de actualización"}
  fun saveSales(c:Context,a:JSONArray):Boolean{val ok=db(c).replace("sales",a);if(ok)try{ReportFile.update(c)}catch(_:Exception){};return ok}

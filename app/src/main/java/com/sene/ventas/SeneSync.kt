@@ -82,6 +82,38 @@ object SeneSyncCore {
     fun isValidQty(qty: Int): Boolean = qty in 1..MAX_QTY
 
     /**
+     * Foto de producto preparada (2026-12-27): campo FOTO con el JPEG
+     * chico en base64 (máx. 512 px, ~60 KB en base64) o FOTO=- si se
+     * quitó. HOY NO VIAJA: el cliente recorta cada campo a 120 caracteres
+     * en [sanitize] y la validación del servidor (copia server-sene)
+     * rechaza cualquier campo de más de 500 caracteres, así que mandar
+     * FOTO ahora haría inválido todo el evento MC/SI/IE y se perdería
+     * también el cambio de precio/categoría/existencia. Por eso
+     * [PHOTO_SYNC_ENABLED] está apagado y los emisores ni lo incluyen:
+     * la foto queda solo en este teléfono hasta que el servidor acepte
+     * FOTO y SeneAdmin la guarde y la muestre. Al activarlo hay que
+     * acordar el campo en el diccionario (docs/DICCIONARIO-SYNC-v1.md).
+     */
+    const val PHOTO_SYNC_ENABLED = false
+
+    /**
+     * Campo FOTO listo para un evento de producto, o null si no debe
+     * viajar: null = sin cambio de foto, "" = foto quitada (FOTO=-),
+     * base64 válido y dentro del tope = FOTO=<base64>. Una foto inválida
+     * o demasiado grande nunca viaja ni recorta el evento. Pura.
+     */
+    fun photoField(photo: String?): Pair<String, String>? = when {
+        photo == null -> null
+        photo.isEmpty() -> "FOTO" to "-"
+        ProductPhotoCore.isValidPhotoBase64(photo) -> "FOTO" to photo
+        else -> null
+    }
+
+    /** El campo FOTO solo se incluye si el envío está activado. Pura. */
+    fun photoFieldIfEnabled(photo: String?): Pair<String, String>? =
+        if (PHOTO_SYNC_ENABLED) photoField(photo) else null
+
+    /**
      * Campos LIBn de los renglones de venta libre (A1): LIB1, LIB2...
      * con `nombre~centavos`. El nombre va sin separadores del formato
      * (~ | ;) y recortado para que el campo nunca pase de 120
@@ -158,10 +190,26 @@ object SeneSyncCore {
     fun newEventId(ts: Long, seq: Long, salt: Long = 0L): String =
         "E" + ts + "-" + String.format(Locale.US, "%03d", (seq + salt) % 1000)
 
-    /** Construye una línea [EC] con un ID ya generado. Los campos vacíos se omiten. */
+    /**
+     * Construye una línea [EC] con un ID ya generado. Los campos vacíos
+     * se omiten. FOTO es la única excepción al recorte de 120 de
+     * [sanitize]: un base64 recortado sería una foto corrupta, así que
+     * FOTO viaja completo si es válido (o FOTO=-) y si no es válido se
+     * omite el campo entero, nunca se corta a la mitad. Hoy ningún
+     * emisor lo incluye (ver [PHOTO_SYNC_ENABLED]).
+     */
     fun buildEvent(id: String, type: String, fields: List<Pair<String, String>>): String {
         val sb = StringBuilder("[EC] ID=").append(id).append("|T=").append(type)
-        for ((k, v) in fields) if (v.isNotBlank()) sb.append("|").append(k).append("=").append(sanitize(v))
+        for ((k, v) in fields) {
+            if (v.isBlank()) continue
+            if (k == "FOTO") {
+                if (v == "-" || ProductPhotoCore.isValidPhotoBase64(v)) {
+                    sb.append("|FOTO=").append(v)
+                }
+            } else {
+                sb.append("|").append(k).append("=").append(sanitize(v))
+            }
+        }
         return sb.toString()
     }
 
@@ -1315,7 +1363,8 @@ object SeneSync {
      * ninguno. No es un tipo nuevo: el servidor solo ve una IE.
      */
     fun emitInventoryIn(c: Context, code: String, qty: Int, employeeId: String = "", payment: Double = 0.0,
-                        name: String = "", price: Double = 0.0, category: String = ""): String? {
+                        name: String = "", price: Double = 0.0, category: String = "",
+                        photo: String? = null): String? {
         if (!SeneSyncCore.isValidProductCode(code) || !SeneSyncCore.isValidQty(qty)) return null
         val now = System.currentTimeMillis()
         // A2 (auditoría 2026-12-27): NOM/PRC/CAT opcionales. Si
@@ -1327,7 +1376,9 @@ object SeneSync {
             if (payment > 0.0) "PAG" to SeneSyncCore.money(payment) else null,
             if (name.isNotBlank() && price > 0.0) "NOM" to name else null,
             if (name.isNotBlank() && price > 0.0) "PRC" to SeneSyncCore.money(price) else null,
-            if (name.isNotBlank() && price > 0.0) "CAT" to category else null))
+            if (name.isNotBlank() && price > 0.0) "CAT" to category else null,
+            // FOTO preparado, apagado hoy (ver PHOTO_SYNC_ENABLED).
+            SeneSyncCore.photoFieldIfEnabled(photo)))
     }
 
     /** Salida de inventario: P=código, Q=cantidad, EMP. */
@@ -1339,13 +1390,16 @@ object SeneSync {
     }
 
     /** Stock inicial (primer inventario): fija la existencia en SeneAdmin (no suma). */
-    fun emitStockInitial(c: Context, code: String, name: String, price: Double, category: String, stock: Int): String? {
+    fun emitStockInitial(c: Context, code: String, name: String, price: Double, category: String, stock: Int,
+                         photo: String? = null): String? {
         if (!SeneSyncCore.isValidProductCode(code) || name.isBlank() || price <= 0.0 ||
             stock !in 0..SeneSyncCore.MAX_QTY) return null
         val now = System.currentTimeMillis()
-        return emit(c, SeneSyncCore.T_STOCK_INITIAL, now, listOf(
+        return emit(c, SeneSyncCore.T_STOCK_INITIAL, now, listOfNotNull(
             "P" to code, "NOM" to name, "PRC" to SeneSyncCore.money(price),
-            "CAT" to category, "STOCK" to stock.toString()))
+            "CAT" to category, "STOCK" to stock.toString(),
+            // FOTO preparado, apagado hoy (ver PHOTO_SYNC_ENABLED).
+            SeneSyncCore.photoFieldIfEnabled(photo)))
     }
 
     /** Producto eliminado por el patrón: P=código del producto. SeneAdmin
@@ -1361,12 +1415,17 @@ object SeneSync {
      * opcional (A2): si SeneAdmin no conoce el código, lo da de alta
      * con nombre, precio y categoría.
      */
-    fun emitCatalog(c: Context, code: String, price: Double, category: String, name: String = ""): String? {
+    fun emitCatalog(c: Context, code: String, price: Double, category: String, name: String = "",
+                    photo: String? = null): String? {
         if (!SeneSyncCore.isValidProductCode(code) || price <= 0.0) return null
         val now = System.currentTimeMillis()
         return emit(c, SeneSyncCore.T_CATALOG, now, listOfNotNull(
             "P" to code, "PRC" to SeneSyncCore.money(price), "CAT" to category,
-            if (name.isNotBlank()) "NOM" to name else null))
+            if (name.isNotBlank()) "NOM" to name else null,
+            // FOTO preparado, apagado hoy (ver PHOTO_SYNC_ENABLED). Solo
+            // lo manda quien cambió la foto; precio/categoría no lo
+            // reenvían para no cargar cada MC con ~60 KB.
+            SeneSyncCore.photoFieldIfEnabled(photo)))
     }
 
     /** Producto dañado: P=código, Q, M=motivo, D=ticket relacionado, EMP. */

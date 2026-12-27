@@ -232,6 +232,21 @@ nombre actual; si SeneAdmin no conoce el código, da de alta el producto
 con nombre, precio y categoría. Ejemplo:
 `T=MC|P=750123|PRC=27.00|CAT=Bebidas|NOM=Coca 600`.
 
+`FOTO` (**preparado, todavía NO viaja**, 2026-12-27): foto del producto
+como JPEG chico en base64 (máx. 512 px, ~60 KB en base64) o `FOTO=-` si
+se quitó. VENTAS ya la guarda localmente (archivo interno por código,
+referencia en el campo `photo` del producto) y los emisores `MC`/`SI`/`IE`
+ya reciben el valor, pero el envío está apagado
+(`SeneSyncCore.PHOTO_SYNC_ENABLED=false`) porque hoy rompería la
+sincronización: el cliente recorta cada campo a 120 caracteres y la
+validación del servidor rechaza campos de más de 500 caracteres, así que
+un `MC` con `FOTO` sería inválido completo y se perdería también el
+cambio de precio/categoría. Para activarlo se necesita, en este orden:
+(1) servidor que acepte `FOTO` en `MC`/`SI`/`IE` con su propio tope,
+(2) SeneAdmin que lo guarde y lo muestre, (3) acordar aquí el campo y
+encender el interruptor en VENTAS. Mientras tanto la foto vive solo en
+el teléfono de VENTAS.
+
 ### PE — Producto eliminado
 
 ```
