@@ -14,11 +14,11 @@ VENTAS_VERSION="3.0.9"
 ADMIN_VERSION="3.0.9"
 
 # --- TAMAÑOS Y HASHES ESPERADOS (verificar tras cada actualización) ---
-VENTAS_SIZE_EXPECTED=5337228
-ADMIN_SIZE_EXPECTED=5362471
+VENTAS_SIZE_EXPECTED=5382284
+ADMIN_SIZE_EXPECTED=5382951
 VIDEO_SIZE_EXPECTED=15306188
-VENTAS_SHA256_EXPECTED="89dc41076be3aabe6b4da47ee61058ec1a564b32cb636576c0ffd53c76473961"
-ADMIN_SHA256_EXPECTED="292c68789a0be3c18ca2987380082c8e4b42f3dd25afd0969afe5ac66f68ac92"
+VENTAS_SHA256_EXPECTED="b0426e0c99ee2ac680a6ed269935249127309d2c2075926fb4c3abae7982328a"
+ADMIN_SHA256_EXPECTED="0cf668f3ff8f43fdd0da48cef9d659c641528b477b9b04122ff4963205c272fd"
 VIDEO_SHA256_EXPECTED="2754c7c9759331f5ccd43a892bab6316508b8857acc0289490e4770ce31ab309"
 
 mkdir -p public
@@ -28,8 +28,8 @@ cp sene-como-funciona-v6.mp4 public/sene-como-funciona-v6.mp4
 cp index.html public/index.html
 sed -i "s/__VENTAS_VERSION__/$VENTAS_VERSION/g; s/__ADMIN_VERSION__/$ADMIN_VERSION/g" public/index.html
 
-VENTAS_SIZE=5382284
-ADMIN_SIZE=5382951
+VENTAS_SIZE=$(stat -c%s public/SENE-VENTAS.apk)
+ADMIN_SIZE=$(stat -c%s public/SENE-ADMIN.apk)
 VIDEO_SIZE=$(stat -c%s public/sene-como-funciona-v6.mp4)
 echo "VENTAS: $VENTAS_SIZE bytes (esperado $VENTAS_SIZE_EXPECTED)"
 echo "ADMIN: $ADMIN_SIZE bytes (esperado $ADMIN_SIZE_EXPECTED)"
@@ -38,8 +38,8 @@ echo "Video: $VIDEO_SIZE bytes (esperado $VIDEO_SIZE_EXPECTED)"
 [ "$ADMIN_SIZE" = "$ADMIN_SIZE_EXPECTED" ] || { echo "ERROR: tamaño de SENE-ADMIN.apk no coincide"; exit 1; }
 [ "$VIDEO_SIZE" = "$VIDEO_SIZE_EXPECTED" ] || { echo "ERROR: tamaño del video no coincide"; exit 1; }
 
-VENTAS_SHA256="b0426e0c99ee2ac680a6ed269935249127309d2c2075926fb4c3abae7982328a"
-ADMIN_SHA256="0cf668f3ff8f43fdd0da48cef9d659c641528b477b9b04122ff4963205c272fd"
+VENTAS_SHA256=$(sha256sum public/SENE-VENTAS.apk | cut -d' ' -f1)
+ADMIN_SHA256=$(sha256sum public/SENE-ADMIN.apk | cut -d' ' -f1)
 VIDEO_SHA256=$(sha256sum public/sene-como-funciona-v6.mp4 | cut -d' ' -f1)
 echo "VENTAS sha256: $VENTAS_SHA256 (esperado $VENTAS_SHA256_EXPECTED)"
 echo "ADMIN sha256: $ADMIN_SHA256 (esperado $ADMIN_SHA256_EXPECTED)"
