@@ -167,18 +167,98 @@ object WorkerTimeOffCore {
         )
     }
 
-    /** Todos los días (AAAA-MM-DD) cubiertos por los periodos. Pura. */
+    /** Día anterior en AAAA-MM-DD. Pura. */
+    fun diaAnterior(fecha: String): String {
+        if (!fechaValida(fecha)) return fecha
+        val c = Calendar.getInstance()
+        c.set(fecha.substring(0, 4).toInt(), fecha.substring(5, 7).toInt() - 1, fecha.substring(8, 10).toInt())
+        c.add(Calendar.DAY_OF_YEAR, -1)
+        return String.format(
+            "%04d-%02d-%02d",
+            c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH)
+        )
+    }
+
+    /** Largo en días de un periodo, extremos incluidos. Pura. */
+    fun largoDias(registro: TimeOff): Int {
+        if (!fechaValida(registro.inicioDia) || !fechaValida(registro.finDia)) return 0
+        fun millis(fecha: String): Long {
+            val c = Calendar.getInstance()
+            c.set(fecha.substring(0, 4).toInt(), fecha.substring(5, 7).toInt() - 1, fecha.substring(8, 10).toInt(), 12, 0, 0)
+            c.set(Calendar.MILLISECOND, 0)
+            return c.timeInMillis
+        }
+        val diff = (millis(registro.finDia) - millis(registro.inicioDia)) / 86400000L
+        return if (diff < 0L) 0 else (diff + 1L).toInt()
+    }
+
+    /** B9 (auditoría 2026-12-27): periodo mayor de un año, para avisar. */
+    fun excedeAnio(registro: TimeOff): Boolean = largoDias(registro) > 366
+
+    /**
+     * Todos los días (AAAA-MM-DD) cubiertos por los periodos. Pura.
+     * B9: el corte ya no es 366 días en silencio; se expanden hasta
+     * 3660 días (10 años) por periodo y un periodo mayor de un año
+     * se avisa en pantalla (ver excedeAnio), no se recorta callado.
+     */
     fun diasCubiertos(periodos: List<TimeOff>): Set<String> {
         val out = mutableSetOf<String>()
         for (periodo in periodos) {
             var dia = periodo.inicioDia
             var guard = 0
-            while (dia <= periodo.finDia && guard++ < 366) {
+            while (dia <= periodo.finDia && guard++ < 3660) {
                 out.add(dia)
                 dia = siguienteDia(dia)
             }
         }
         return out
+    }
+
+    /**
+     * A9 (auditoría 2026-12-27): días YA PASADOS de los periodos
+     * guardados que la lista nueva no trae. Incluye la parte pasada
+     * de un periodo EN CURSO (empezó el lunes, hoy es miércoles y la
+     * lista nueva ya no lo trae: lunes y martes se conservan, no se
+     * borran; si no, pasarían a falta y perderían el goce). Los días
+     * que la lista nueva sí trae mandan con su tipo y goce nuevos.
+     * Pura.
+     */
+    fun conservarDiasPasados(
+        viejos: List<TimeOff>,
+        nuevos: List<TimeOff>,
+        hoy: String
+    ): List<TimeOff> {
+        val diasNuevos = diasCubiertos(nuevos)
+        val out = mutableListOf<TimeOff>()
+        for (tipo in Tipo.values()) {
+            for (conGoce in listOf(true, false)) {
+                val dias = diasCubiertos(viejos.filter { it.tipo == tipo && it.conGoce == conGoce })
+                    .filter { it < hoy && it !in diasNuevos }
+                    .toSet()
+                out.addAll(periodosDesdeDias(
+                    viejos.firstOrNull()?.employeeId ?: nuevos.firstOrNull()?.employeeId ?: "",
+                    tipo, dias, conGoce
+                ))
+            }
+        }
+        return out.filter { it.employeeId.isNotBlank() }
+            .sortedWith(compareBy({ it.inicioDia }, { it.finDia }))
+    }
+
+    /**
+     * B11 (auditoría 2026-12-27): quita UN día de un tipo (permiso o
+     * vacaciones), también si ya pasó, partiendo el periodo que lo
+     * cubre. Los demás días y tipos quedan igual, con su goce. Pura.
+     */
+    fun quitarDia(periodos: List<TimeOff>, tipo: Tipo, dia: String): List<TimeOff> {
+        if (!fechaValida(dia)) return periodos
+        val out = mutableListOf<TimeOff>()
+        for (p in periodos) {
+            if (p.tipo != tipo || !cubre(p, dia)) { out.add(p); continue }
+            if (p.inicioDia < dia) out.add(p.copy(finDia = diaAnterior(dia)))
+            if (p.finDia > dia) out.add(p.copy(inicioDia = siguienteDia(dia)))
+        }
+        return out.sortedWith(compareBy({ it.inicioDia }, { it.finDia }))
     }
 
     /** El periodo aprobado que cubre el día, o null si ninguno lo cubre. */
@@ -259,7 +339,7 @@ object WorkerTimeOff {
         all(c).filter { it.employeeId == employeeId }
             .sortedWith(compareBy({ it.inicioDia }, { it.finDia }))
 
-    private fun save(c: Context, items: List<WorkerTimeOffCore.TimeOff>) {
+    private fun save(c: Context, items: List<WorkerTimeOffCore.TimeOff>): Boolean {
         val a = JSONArray()
         items.forEach {
             a.put(
@@ -269,7 +349,9 @@ object WorkerTimeOff {
                     .put("goc", it.conGoce)
             )
         }
-        prefs(c).edit().putString(KEY, a.toString()).apply()
+        // commit (no apply): quien aplica un TR necesita saber si de
+        // verdad quedó guardado para no aplicar a medias (M12).
+        return prefs(c).edit().putString(KEY, a.toString()).commit()
     }
 
     /**
@@ -285,15 +367,37 @@ object WorkerTimeOff {
      * Idempotente: guardar dos veces lo mismo deja lo mismo.
      */
     @Synchronized
-    fun replaceForWorker(c: Context, employeeId: String, nuevos: List<WorkerTimeOffCore.TimeOff>) {
+    fun replaceForWorker(c: Context, employeeId: String, nuevos: List<WorkerTimeOffCore.TimeOff>): Boolean {
         val hoy = WorkerTimeOffCore.hoyString(System.currentTimeMillis())
         val resto = all(c).filter { it.employeeId != employeeId }
         val limpios = nuevos.filter { it.employeeId == employeeId }
             .sortedWith(compareBy({ it.inicioDia }, { it.finDia }))
-        val pasados = all(c).filter { it.employeeId == employeeId && it.finDia < hoy }
-            .filter { viejo -> limpios.none { nuevo -> viejo.finDia >= nuevo.inicioDia && viejo.inicioDia <= nuevo.finDia } }
-            .sortedWith(compareBy({ it.inicioDia }, { it.finDia }))
-        save(c, resto + pasados + limpios)
+        // A9: se conservan los días ya pasados, incluida la parte
+        // pasada de un periodo en curso que la lista nueva acortó o
+        // canceló. Solo de hoy en adelante manda la lista nueva.
+        val pasados = WorkerTimeOffCore.conservarDiasPasados(
+            all(c).filter { it.employeeId == employeeId }, limpios, hoy
+        )
+        return save(c, resto + pasados + limpios)
+    }
+
+    /**
+     * B11: quita un día de permiso/vacación de un trabajador, también
+     * pasado (su goce deja de contar), sin tocar los demás días.
+     * Idempotente: quitar un día que ya no está deja lo mismo.
+     */
+    @Synchronized
+    fun removeDay(c: Context, employeeId: String, tipo: WorkerTimeOffCore.Tipo, dia: String): Boolean {
+        val resto = all(c).filter { it.employeeId != employeeId }
+        val suyos = WorkerTimeOffCore.quitarDia(forWorker(c, employeeId), tipo, dia)
+        return save(c, resto + suyos)
+    }
+
+    /** Restaura la lista exacta de un trabajador (vuelta atrás del TR, M12). */
+    @Synchronized
+    fun restoreForWorker(c: Context, employeeId: String, viejos: List<WorkerTimeOffCore.TimeOff>): Boolean {
+        val resto = all(c).filter { it.employeeId != employeeId }
+        return save(c, resto + viejos.filter { it.employeeId == employeeId })
     }
 
     /** Días con vacaciones/permiso aprobado de un trabajador (AAAA-MM-DD). */

@@ -28,7 +28,15 @@ object ActivationApi {
     // Se vuelve a preguntar solo si no hay fecha, si vence en menos de 2 días,
     // o si pasaron más de 24 horas desde la última consulta.
     const val LICENSE_CHECK_INTERVAL_MILLIS = 24L * 60L * 60L * 1000L // 24 horas
-    const val LICENSE_NEAR_EXPIRY_MILLIS = 2L * 24L * 60L * 60L * 1000L // 2 días
+    const val LICENSE_NEAR_EXPIRY_MILLIS = 2L * 24L * 60L * 1000L // 2 días
+
+    // M2 (auditoría 2026-12-27): ventana de gracia sin red, acotada.
+    // Sin poder preguntar al servidor, la fecha guardada solo vale si
+    // la última confirmación del servidor fue hace 3 días o menos.
+    // Pasado eso, una licencia revocada o traspasada ya no sigue
+    // trabajando en el teléfono viejo: hay que conectarse para que el
+    // servidor confirme. Con red se pregunta cada 24 horas como antes.
+    const val LICENSE_OFFLINE_GRACE_MILLIS = 3L * 24L * 60L * 60L * 1000L // 3 días
 
     private fun identityKey(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -116,6 +124,12 @@ object ActivationApi {
                 editor.putString("saved_license_expires_at", expiry)
                 editor.putString("saved_license_business_name", result.optString("business_name"))
             }
+            // M2: si el servidor dice que no está activa (revocada o
+            // traspasada), queda anotado; lo guardado no debe reabrir
+            // la puerta en la siguiente revisión sin preguntar.
+            if (result.has("active")) {
+                editor.putBoolean("saved_license_active", result.optBoolean("active"))
+            }
             editor.putLong("saved_license_checked_at", System.currentTimeMillis())
             editor.apply()
         }
@@ -202,27 +216,46 @@ object ActivationApi {
         if (status.optBoolean("active") != true) return false
         if (status.optBoolean("expired")) return false
         val serverExpiryMillis = parseLicenseExpiryMillis(status.optString("expires_at").orEmpty())
-        if (trustedNow != null && serverExpiryMillis > 0L && serverExpiryMillis <= trustedNow) return false
+        // M2: sin fecha de vencimiento entendible no se abre; antes la
+        // comparación se saltaba si la fecha venía vacía.
+        if (serverExpiryMillis <= 0L) return false
+        if (trustedNow != null && serverExpiryMillis <= trustedNow) return false
         return true
     }
 
+    // Decisión pura (sin teléfono ni red): ¿la fecha guardada sigue
+    // valiendo sin preguntar al servidor? Solo dentro de la ventana de
+    // gracia desde la última confirmación y antes del vencimiento.
+    fun offlineGraceAllows(checkedAtMillis: Long, nowMillis: Long, expiryMillis: Long): Boolean {
+        if (expiryMillis <= 0L || expiryMillis <= nowMillis) return false
+        if (checkedAtMillis <= 0L) return false
+        val sinceCheck = nowMillis - checkedAtMillis
+        return sinceCheck in 0..LICENSE_OFFLINE_GRACE_MILLIS
+    }
+
     // Estado de licencia armado solo con lo guardado en el teléfono, sin llamar al servidor.
-    // Devuelve null si no hay ninguna fecha guardada. La fecha de vencimiento no cambia.
-    // M43: sin hora verificada (teléfono reiniciado o más de 24 h sin verificar) ya no
-    // se devuelve null: la fecha guardada se compara con el reloj del teléfono, solo
-    // para saber si ya venció. Atrasar el reloj puede mostrar como vigente una licencia
-    // vencida hasta que vuelva a haber internet y se verifique; es el costo de no
-    // bloquear el trabajo sin red. Solo se bloquea si la licencia venció según la
-    // fecha guardada.
+    // Devuelve null si no hay fecha guardada o si ya pasó la ventana de
+    // gracia sin confirmación del servidor (M2). Sin hora verificada la
+    // fecha guardada se compara con el reloj del teléfono solo para
+    // saber si ya venció.
     fun cachedLicenseStatus(context: Context): JSONObject? {
         val expiry = savedLicenseExpiry(context)
         val expiryMillis = parseLicenseExpiryMillis(expiry)
         if (expiry.isBlank() || expiryMillis <= 0L) return null
         val now = trustedNowMillis(context) ?: System.currentTimeMillis()
+        // M2: fuera de la ventana de gracia sin confirmación del
+        // servidor, lo guardado ya no alcanza para abrir la puerta.
+        if (!offlineGraceAllows(savedLicenseCheckedAt(context), now, expiryMillis) &&
+            expiryMillis > now
+        ) return null
         val expired = expiryMillis <= now
+        // Sin marca guardada (instalaciones de antes) se supone activa
+        // si hay fecha vigente, como hasta ahora.
+        val savedActive = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean("saved_license_active", true)
         return JSONObject()
             .put("ok", true)
-            .put("active", !expired)
+            .put("active", savedActive && !expired)
             .put("expired", expired)
             .put("expires_at", expiry)
             .put("business_name", savedLicenseBusiness(context))
@@ -269,8 +302,8 @@ object ActivationApi {
             .put("installation_id", installationId(context)))
     }
 
-    // Transferencia de licencia desde YA SOY CLIENTE SENE.
-    // El endpoint se implementará en SERVER-SENE en la siguiente etapa.
+    // Transferencia de licencia desde YA SOY CLIENTE SENE: el servidor
+    // ya tiene este camino y decide si el traspaso procede.
     fun transferAccountDevice(context: Context, folio: String, code: String): JSONObject {
         return post("/account/device/transfer", JSONObject()
             .put("folio", folio.trim().uppercase())
@@ -315,22 +348,29 @@ object ActivationApi {
     fun pendingFolio(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("pending_folio", "").orEmpty()
 
-    // L57: sin pendiente guardado el importe por defecto es el de activación nueva
-    // ($299 = 29900 centavos), no el de renovación ($100 = 10000 centavos).
+    // B4 (auditoría 2026-12-27): sin importe guardado se devuelve 0
+    // (desconocido), nunca un importe supuesto: pagar el enlace de
+    // otro importe no se puede emparejar con la solicitud. Quien paga
+    // revisa que el importe sea uno conocido antes de abrir el enlace.
     fun pendingAmount(context: Context): Int =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt("pending_amount_cents", 29900)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt("pending_amount_cents", 0)
 
     fun pendingExpiresAt(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("pending_expires_at", "").orEmpty()
 
     fun saveActivationCredential(context: Context, folio: String, code: String, expiresAt: String) {
         val encryptedCode = encryptIdentity(code.trim().uppercase())
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("saved_activation_folio", folio.trim().uppercase())
             .putString("saved_activation_code_enc", encryptedCode)
-            .putString("saved_license_expires_at", expiresAt)
-            .putLong("saved_license_checked_at", System.currentTimeMillis())
-            .apply()
+        // Una fecha vacía nunca borra la fecha guardada ni renueva la
+        // ventana de gracia sin confirmación del servidor (M2).
+        if (expiresAt.isNotBlank()) {
+            editor.putString("saved_license_expires_at", expiresAt)
+            editor.putBoolean("saved_license_active", true)
+            editor.putLong("saved_license_checked_at", System.currentTimeMillis())
+        }
+        editor.apply()
     }
 
     fun savedActivationCode(context: Context): String {

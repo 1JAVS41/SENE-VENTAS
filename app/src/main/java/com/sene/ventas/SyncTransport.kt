@@ -192,14 +192,38 @@ object SyncTransport {
      * la firma misma cuando no hay código: si el envío falla, lo hace
      * como cualquier fallo de red.
      *
-     * Pública para que el registro del token FCM (/sync/register-push,
-     * SeneFcmTokenRegistrar) pueda usarla con el mismo esquema cuando
-     * se le autorice el cambio de una línea.
+     * Pública porque el registro de avisos push (/sync/register-push,
+     * SeneFcmTokenRegistrar) la usa con el mismo esquema.
      */
     fun postSigned(context: Context, path: String, payload: JSONObject): JSONObject {
         val appContext = context.applicationContext
+        val first = postSignedOnce(appContext, path, payload, null)
+        // M3 (auditoría 2026-12-27): TODA respuesta con hora del
+        // servidor refresca la hora verificada, también los errores:
+        // así un reloj desviado se corrige con el primer contacto y
+        // la sincronización no queda atorada firmando con hora vieja.
+        val serverTime = first.optLong("_server_time", 0L)
+        if (serverTime > 0L) {
+            try { ActivationApi.recordVerifiedTime(appContext, serverTime) } catch (_: Exception) { }
+        }
+        // Si el servidor rechazó la firma por hora (401) y trajo su
+        // hora, se reintenta UNA sola vez firmando con esa hora.
+        if (first.optInt("_http_status", 0) == 401 && serverTime > 0L) {
+            val retry = postSignedOnce(appContext, path, payload, serverTime / 1000L)
+            val retryTime = retry.optLong("_server_time", 0L)
+            if (retryTime > 0L) {
+                try { ActivationApi.recordVerifiedTime(appContext, retryTime) } catch (_: Exception) { }
+            }
+            return retry
+        }
+        return first
+    }
+
+    private fun postSignedOnce(context: Context, path: String, payload: JSONObject, forcedTimestampSeconds: Long?): JSONObject {
+        val appContext = context.applicationContext
         val body = payload.toString()
-        val timestampSeconds = ((ActivationApi.trustedNowMillis(appContext) ?: System.currentTimeMillis()) / 1000L)
+        val timestampSeconds = forcedTimestampSeconds
+            ?: ((ActivationApi.trustedNowMillis(appContext) ?: System.currentTimeMillis()) / 1000L)
         val code = try { ActivationApi.savedActivationCode(appContext) } catch (_: Exception) { "" }
         val connection = (URL(ActivationApi.BASE_URL + path).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -586,6 +610,8 @@ object SyncTransport {
                     SeneSyncCore.T_PAYROLL -> SeneSyncCore.applyPayrollPayment(appContext, fields)
                     SeneSyncCore.T_LOAN -> SeneSyncCore.applyLoanDecision(appContext, fields)
                     SeneSyncCore.T_CONSUMPTION -> SeneSyncCore.applyConsumptionDecision(appContext, fields)
+                    // M23: corrección de turno (AE con COR=1).
+                    SeneSyncCore.T_ATTENDANCE_IN -> SeneSyncCore.applyShiftCorrection(appContext, fields)
                     else -> SeneSyncCore.ReverseApply(false, "tipo no esperado en el camino inverso")
                 }
                 // Avisos (dueño 2026-12-03): si el patrón acaba de decidir
@@ -599,7 +625,19 @@ object SyncTransport {
                     if (decisionType == SeneSyncCore.T_LOAN || decisionType == SeneSyncCore.T_CONSUMPTION) {
                         try {
                             SeneSyncCore.parseDecision(fields)?.let { decision ->
-                                SeneNotifications.notifyDecision(appContext, decision.entryId, decisionType == SeneSyncCore.T_LOAN, decision.approved)
+                                // M28: el aviso lleva la cantidad de la
+                                // solicitud ya aplicada y la hora.
+                                val amountCents = try {
+                                    EmployeePayroll.entries(appContext)
+                                        .firstOrNull { it.id == decision.entryId }?.amountCents ?: 0L
+                                } catch (_: Exception) {
+                                    0L
+                                }
+                                SeneNotifications.notifyDecision(
+                                    appContext, decision.entryId,
+                                    decisionType == SeneSyncCore.T_LOAN, decision.approved,
+                                    amountCents, System.currentTimeMillis()
+                                )
                             }
                         } catch (_: Exception) { }
                     }

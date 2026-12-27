@@ -153,6 +153,18 @@ trabajadores, nómina ni asistencias.
   la existencia de cada producto según `P`. No se emite además un `IS`
   por la venta (sería doble).
 
+Venta libre (A1, auditoría 2026-12-27): un renglón sin código de barras
+viaja en `P` como una sola línea sintética `SENELIBRE:<n>` (n = número
+de renglones libres) y cada renglón en su campo `LIB1`, `LIB2`, ... con
+el formato `nombre~centavos` (cantidad 1 por renglón). Ejemplo solo
+venta libre: `P=SENELIBRE:2|TOT=43.00|LIB1=Pan dulce~2500|LIB2=Cafe~1800`.
+Ejemplo mezclada: `P=750123:2,SENELIBRE:1|...|LIB1=Pan dulce~2500`.
+`TOT` ya incluye la venta libre. SeneAdmin debe: aceptar la venta
+aunque no haya productos reales, NO bajar existencia por `SENELIBRE`,
+NO crear un producto real con ese código y mostrar cada `LIBn` como
+renglón de la venta con su nombre y precio. Ningún producto real puede
+usar un código que empiece con `SENELIBRE` (VENTAS ya lo impide).
+
 Corrección de venta (devolución o cambio, F-06): mismo tipo `V`, mismo
 `D` del ticket original, con cantidades negativas en `P` y `TOT`
 negativo o cero. Devolución: `P=12:-1|TOT=-100.00` (devuelve 1 unidad
@@ -178,6 +190,14 @@ pago. SeneAdmin lo anota en el historial de caja, así el pago ya no
 depende de que el cierre (CC) llegue bien. Un ajuste manual de existencia
 (sin proveedor) nunca lleva `PAG`.
 
+Alta de producto (A2, auditoría 2026-12-27): `NOM`, `PRC` y `CAT`
+opcionales. VENTAS los manda con los datos locales del producto. Si
+SeneAdmin no conoce el código `P` y vienen `NOM`/`PRC`, debe dar de
+alta el producto con nombre, precio y categoría antes de sumar `Q`.
+Si el producto ya existe, una `IE` no pisa su precio ni su categoría
+(para eso está `MC`). Ejemplo:
+`T=IE|P=750123|Q=20|EMP=15|PAG=500.00|NOM=Coca 600|PRC=25.00|CAT=Bebidas`.
+
 ### IS — Salida de inventario
 
 ```
@@ -197,6 +217,8 @@ SeneAdmin resta de la existencia. Las ventas **no** usan `IS` (usan `V`).
   en ese valor (no suma). Sirve para el primer inventario.
 - `NOM`, `PRC`, `CAT`: crean el producto en el catálogo de SeneAdmin si
   no existe.
+- También lo emite SOY PATRÓN al dar de alta un producto nuevo, con su
+  existencia inicial en `STOCK` (A2, auditoría 2026-12-27).
 
 ### MC — Cambio de catálogo (precio y/o categoría)
 
@@ -205,7 +227,10 @@ SeneAdmin resta de la existencia. Las ventas **no** usan `IS` (usan `V`).
 ```
 
 SeneAdmin actualiza precio y categoría del producto `P` con los valores
-actuales. El nombre no cambia en VENTAS, por eso no viaja aquí.
+actuales. `NOM` opcional (A2, auditoría 2026-12-27): VENTAS manda el
+nombre actual; si SeneAdmin no conoce el código, da de alta el producto
+con nombre, precio y categoría. Ejemplo:
+`T=MC|P=750123|PRC=27.00|CAT=Bebidas|NOM=Coca 600`.
 
 ### PE — Producto eliminado
 

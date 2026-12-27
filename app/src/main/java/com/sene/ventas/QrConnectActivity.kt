@@ -332,7 +332,7 @@ class QrConnectActivity : Activity() {
         } else {
             AlertDialog.Builder(this)
                 .setTitle("QR DE ${conn.business}")
-                .setMessage("Este QR es de tu negocio \"${conn.business}\".\n\nAl continuar se activa tu licencia, se guarda tu clave de Muse y tu clave compartida, sin escribir nada a mano.")
+                .setMessage("Este QR es de tu negocio \"${conn.business}\".\n\nAl continuar se activa tu licencia, se guarda tu clave de Muse y tu clave para reportes, sin escribir nada a mano.")
                 .setPositiveButton("ACTIVAR Y CONECTAR") { _, _ -> activate(conn) }
                 .setNegativeButton("CANCELAR", null)
                 .show()
@@ -358,7 +358,7 @@ class QrConnectActivity : Activity() {
                 ActivationApi.redeem(this, conn.folio, conn.code)
             } catch (_: Exception) {
                 org.json.JSONObject().put("ok", false)
-                    .put("message", "No se pudo conectar con SERVER-SENE. Revisa tu conexión e inténtalo de nuevo.")
+                    .put("message", "No se pudo conectar con SENE. Revisa tu conexión e inténtalo de nuevo.")
             }
             // Si el código ya se usó, el servidor confirma si la licencia
             // está activa en este teléfono y para qué negocio: el traspaso
@@ -375,14 +375,17 @@ class QrConnectActivity : Activity() {
                     ActivationApi.clearPending(this)
                     finishConnection(conn, result.optString("expires_at"), alreadyActive = false)
                 } else if (result.optString("error") == "CODIGO_YA_UTILIZADO" &&
-                    (ActivationApi.savedActivationFolio(this).equals(conn.folio, ignoreCase = true) ||
-                        (status?.optBoolean("active") == true &&
-                            status.optString("business_name").equals(conn.business, ignoreCase = true)))
+                    status?.optBoolean("active") == true &&
+                    (status.optString("business_name").isBlank() ||
+                        status.optString("business_name").equals(conn.business, ignoreCase = true))
                 ) {
-                    // El código ya se usó y la licencia ya estaba activada
-                    // aquí (mismo folio guardado) o está activa en este
-                    // teléfono para este negocio; solo falta conectar y
-                    // pasar los datos a SeneAdmin.
+                    // A4 (auditoría 2026-12-27): el código ya se usó y el
+                    // servidor confirma que la licencia está ACTIVA en
+                    // este teléfono para este negocio; solo falta
+                    // conectar y pasar los datos a SeneAdmin. Que el
+                    // folio guardado coincida ya no alcanza: un teléfono
+                    // viejo tras un traspaso no se vuelve a vincular.
+                    // El QR no caduca; lo que se exige es licencia activa.
                     // M45 (auditoria 2026-12-07): guardar folio y código
                     // también en este camino, igual que en el camino ok y
                     // en finishTransfer; sin esto el teléfono quedaba sin
@@ -417,7 +420,7 @@ class QrConnectActivity : Activity() {
                 if (status == null) {
                     drawMain()
                     AlertDialog.Builder(this).setTitle("No se pudo revisar")
-                        .setMessage("No se pudo conectar con SERVER-SENE. Revisa tu conexión e inténtalo de nuevo.")
+                        .setMessage("No se pudo conectar con SENE. Revisa tu conexión e inténtalo de nuevo.")
                         .setPositiveButton("ENTENDIDO", null).show()
                     return@runOnUiThread
                 }
@@ -433,6 +436,20 @@ class QrConnectActivity : Activity() {
                     drawMain()
                     AlertDialog.Builder(this).setTitle("Este QR es de otro negocio")
                         .setMessage("Este QR es de \"${conn.business}\" y este teléfono está vinculado a \"$serverBusiness\". Escanea el QR de tu negocio.")
+                        .setPositiveButton("ENTENDIDO", null).show()
+                    return@runOnUiThread
+                }
+                // B5: la clave queda guardada en VENTAS antes de pasar
+                // los datos; si no se guardó, no se pasa nada.
+                val keySaved = try {
+                    ReportCrypto.saveKey(this, conn.sharedKey)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!keySaved) {
+                    drawMain()
+                    AlertDialog.Builder(this).setTitle("No se pudo vincular")
+                        .setMessage("La clave para reportes no se pudo guardar en este teléfono. Vuelve a escanear el QR.")
                         .setPositiveButton("ENTENDIDO", null).show()
                     return@runOnUiThread
                 }
@@ -457,7 +474,7 @@ class QrConnectActivity : Activity() {
                 ActivationApi.transferAccountDevice(this, conn.folio, conn.code)
             } catch (_: Exception) {
                 org.json.JSONObject().put("ok", false)
-                    .put("message", "No se pudo conectar con SERVER-SENE. Revisa tu conexión e inténtalo de nuevo.")
+                    .put("message", "No se pudo conectar con SENE. Revisa tu conexión e inténtalo de nuevo.")
             }
             // Después de transferir hay que confirmar con el servidor, igual
             // que en YA SOY CLIENTE SENE.
@@ -499,7 +516,7 @@ class QrConnectActivity : Activity() {
                 if (status == null) {
                     drawMain()
                     AlertDialog.Builder(this).setTitle("No se pudo revisar")
-                        .setMessage("No se pudo conectar con SERVER-SENE. Revisa tu conexión e inténtalo de nuevo.")
+                        .setMessage("No se pudo conectar con SENE. Revisa tu conexión e inténtalo de nuevo.")
                         .setPositiveButton("ENTENDIDO", null).show()
                     return@runOnUiThread
                 }
@@ -570,9 +587,9 @@ class QrConnectActivity : Activity() {
         content.addView(body("Inicio de sesión correcto.", true))
         content.addView(body("Este dispositivo quedó vinculado a $businessName. El dispositivo anterior perdió el acceso. Tu suscripción y fecha de vencimiento se conservaron."))
         if (keySaved) {
-            content.addView(body("✓ Clave compartida guardada."))
+            content.addView(body("✓ Clave para reportes guardada."))
         } else {
-            content.addView(body("La clave compartida no se pudo guardar. Vuelve a escanear el QR para guardarla."))
+            content.addView(body("La clave para reportes no se pudo guardar. Vuelve a escanear el QR para guardarla."))
         }
         if (museSaved) {
             content.addView(body("✓ Clave de Muse guardada."))
@@ -588,9 +605,16 @@ class QrConnectActivity : Activity() {
             }
             content.addView(body("Licencia activa hasta $dateText"))
         }
-        content.addView(body("Pasando tus datos a SeneAdmin…"))
-        content.addView(action("VOLVER", false) { finish() })
-        passToSeneAdmin()
+        // B5: sin clave guardada en VENTAS no se pasa nada a
+        // SeneAdmin, igual que en la activación (finishConnection).
+        if (keySaved) {
+            content.addView(body("Pasando tus datos a SeneAdmin…"))
+            content.addView(action("VOLVER", false) { finish() })
+            passToSeneAdmin()
+        } else {
+            content.addView(body("No se pasaron los datos a SeneAdmin porque la clave para reportes no se pudo guardar. Vuelve a escanear el QR."))
+            content.addView(action("VOLVER", false) { finish() })
+        }
     }
 
     private fun transferErrorMessage(result: org.json.JSONObject): String {
@@ -627,9 +651,9 @@ class QrConnectActivity : Activity() {
         content.addView(section("Lo que quedó guardado"))
         content.addView(body("✓ Clave de Muse guardada."))
         if (keySaved) {
-            content.addView(body("✓ Clave compartida guardada."))
+            content.addView(body("✓ Clave para reportes guardada."))
         } else {
-            content.addView(body("La clave compartida no se pudo guardar. Escanea el QR de nuevo."))
+            content.addView(body("La clave para reportes no se pudo guardar. Escanea el QR de nuevo."))
         }
         // L55 (auditoría 2026-12-07): si la clave compartida no se
         // guardó en VENTAS, no se le pasa nada a SeneAdmin: SeneAdmin
@@ -641,7 +665,7 @@ class QrConnectActivity : Activity() {
             content.addView(action("VOLVER", false) { finish() })
             passToSeneAdmin()
         } else {
-            content.addView(body("No se pasaron los datos a SeneAdmin porque la clave compartida no se pudo guardar. Vuelve a escanear el QR."))
+            content.addView(body("No se pasaron los datos a SeneAdmin porque la clave para reportes no se pudo guardar. Vuelve a escanear el QR."))
             content.addView(action("VOLVER", false) { finish() })
         }
     }

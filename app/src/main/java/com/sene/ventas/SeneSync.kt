@@ -53,6 +53,76 @@ object SeneSyncCore {
     fun sanitize(value: String): String =
         value.replace('|', ' ').replace('\n', ' ').replace('\r', ' ').replace(Regex("\\s+"), " ").trim().take(120)
 
+    /**
+     * Código reservado de venta libre (A1, auditoría 2026-12-27).
+     * En el campo P de una venta viaja `SENELIBRE:<n>` (n = renglones
+     * libres) para que el evento nunca salga sin productos, y cada
+     * renglón viaja en LIB1, LIB2, ... como `nombre~centavos`.
+     * SeneAdmin NO debe bajar existencia por SENELIBRE ni crearlo como
+     * producto: debe mostrar cada LIBn como renglón de la venta.
+     * Ningún producto real puede usar un código que empiece así.
+     */
+    const val FREE_SALE_CODE = "SENELIBRE"
+    /** Cantidad máxima por operación que acepta la sincronización (B3). */
+    const val MAX_QTY = 100000
+
+    /**
+     * B3 (auditoría 2026-12-27): código válido para sincronizar. Sin
+     * separadores del protocolo (| , : = ; ~), sin espacios ni saltos,
+     * máximo 64 caracteres y nunca el código reservado de venta libre.
+     */
+    fun isValidProductCode(code: String): Boolean {
+        val c = code.trim()
+        if (c.isEmpty() || c.length > 64) return false
+        if (c.uppercase().startsWith(FREE_SALE_CODE)) return false
+        return c.none { it == '|' || it == ',' || it == ':' || it == '=' || it == ';' || it == '~' || it.isWhitespace() || it.isISOControl() }
+    }
+
+    /** Cantidad válida para sincronizar (B3): 1..MAX_QTY. */
+    fun isValidQty(qty: Int): Boolean = qty in 1..MAX_QTY
+
+    /**
+     * Campos LIBn de los renglones de venta libre (A1): LIB1, LIB2...
+     * con `nombre~centavos`. El nombre va sin separadores del formato
+     * (~ | ;) y recortado para que el campo nunca pase de 120
+     * caracteres ni se corte a la mitad al construir el evento. Pura.
+     */
+    fun freeSaleFields(items: List<Pair<String, Long>>): List<Pair<String, String>> =
+        items.mapIndexed { index, (name, cents) ->
+            val clean = name.replace('~', ' ').replace('|', ' ').replace(';', ' ')
+                .replace(Regex("\\s+"), " ").trim().ifBlank { "Venta libre" }.take(80)
+            "LIB" + (index + 1) to clean + "~" + cents.coerceAtLeast(0L)
+        }
+
+    /**
+     * Campo DET de una venta (A2): codigo~nombre~precio~categoria por
+     * producto, separados con ; (precio en pesos con 2 decimales), para
+     * que SeneAdmin dé de alta la ficha si aún no conoce el código en
+     * vez de crearla provisional. Nombre/categoría van sin separadores
+     * (~ ; |). buildEvent recorta cada campo a 120 caracteres: solo
+     * viajan renglones completos que quepan, nunca uno cortado a la
+     * mitad (los que no quepan ya viajaron por SI/IE/MC al darlos de
+     * alta, y SeneAdmin no atora la venta por desconocido). Pura.
+     */
+    fun catalogDetailField(
+        items: List<Triple<String, String, Pair<Double, String>>>
+    ): String {
+        fun clean(v: String) = v.replace('~', ' ').replace(';', ' ')
+            .replace('|', ' ').replace(Regex("\\s+"), " ").trim()
+        val parts = mutableListOf<String>()
+        var length = 0
+        for ((code, name, priceCategory) in items) {
+            if (!isValidProductCode(code)) continue
+            val part = code + "~" + clean(name).take(40) + "~" +
+                money(priceCategory.first.coerceAtLeast(0.0)) + "~" +
+                clean(priceCategory.second).take(24)
+            val extra = part.length + if (parts.isEmpty()) 0 else 1
+            if (length + extra > 120) break
+            parts.add(part); length += extra
+        }
+        return parts.joinToString(";")
+    }
+
     /** Dinero en pesos con 2 decimales, sin comas ni símbolo ($350.00 -> "350.00"). */
     fun money(value: Double): String =
         String.format(Locale.US, "%.2f", value)
@@ -320,36 +390,38 @@ object SeneSyncCore {
         if (he != null && !WorkerScheduleStore.isHourMinute(he)) return ReverseApply(false, "HE inválida")
         if (hx != null && !WorkerScheduleStore.isHourMinute(hx)) return ReverseApply(false, "HX inválida")
         if (tol != null && tol !in 0..120) return ReverseApply(false, "TOL inválido")
-        if (he != null && hx != null && he >= hx) return ReverseApply(false, "HE debe ser antes que HX")
+        // M11 (auditoría 2026-12-27): horario nocturno válido
+        // (22:00-06:00 cruza medianoche, igual que el almacén de
+        // horarios). Solo se rechaza entrada igual a salida.
+        if (he != null && hx != null && he == hx) return ReverseApply(false, "HE y HX no pueden ser la misma hora")
         val act = fields["ACT"]?.trim()
         if (act != null && act != "0" && act != "1") return ReverseApply(false, "ACT inválido")
+        // B11: quitar un día pasado de permiso/vacación (QPER/QVAC).
+        val qper = fields["QPER"]?.trim()?.takeIf { it.isNotBlank() }
+        val qvac = fields["QVAC"]?.trim()?.takeIf { it.isNotBlank() }
+        if (qper != null && !WorkerTimeOffCore.fechaValida(qper)) {
+            return ReverseApply(false, "QPER inválido")
+        }
+        if (qvac != null && !WorkerTimeOffCore.fechaValida(qvac)) {
+            return ReverseApply(false, "QVAC inválido")
+        }
         val pinSalt = fields["PSL"]?.trim()?.takeIf { it.isNotBlank() }
         val pinHash = fields["PPH"]?.trim()?.takeIf { it.isNotBlank() }
         val hasPin = pinSalt != null || pinHash != null
         if (hasPin && !WorkerProfiles.isPinPairValid(pinSalt ?: "", pinHash ?: "")) {
             return ReverseApply(false, "par PIN inválido")
         }
-        // ---- Aplicar ----
+        // ---- Validar lo que depende de lo ya guardado, ANTES de tocar
+        // nada (M12, auditoría 2026-12-27): antes, si guardar la nómina
+        // fallaba, el perfil/horario ya habían cambiado y las
+        // vacaciones se perdían. Ahora todo se valida primero y, si un
+        // guardado falla a mitad, se vuelve atrás a la foto anterior.
         val name = fields["NOM"]?.trim()?.takeIf { it.isNotBlank() }
         val phone = fields["TEL"]?.trim()?.takeIf { it.isNotBlank() }
         val role = fields["PUE"]?.trim()?.takeIf { it.isNotBlank() }
-        if (name != null || phone != null || fch != null) {
-            if (!WorkerProfiles.updateDetails(app, emp, name, phone, fch)) {
-                return ReverseApply(false, "no se pudo guardar el perfil")
-            }
-        }
-        if (role != null && !WorkerProfiles.updateRole(app, emp, role)) {
-            return ReverseApply(false, "no se pudo guardar el puesto")
-        }
-        if (act != null && !WorkerProfiles.setActive(app, emp, act == "1")) {
-            return ReverseApply(false, "no se pudo guardar si el trabajador está activo")
-        }
-        if (hasPin && !WorkerProfiles.applyPinHash(app, emp, pinSalt!!, pinHash!!)) {
-            return ReverseApply(false, "no se pudo guardar el PIN")
-        }
-        if (sue != null || dia != null || hor != null || dlab != null) {
-            val oldCfg = EmployeePayroll.config(app, emp)
-            val cfg = if (oldCfg != null) {
+        val oldCfg = EmployeePayroll.config(app, emp)
+        val newCfg = if (sue != null || dia != null || hor != null || dlab != null) {
+            if (oldCfg != null) {
                 oldCfg.copy(
                     employee = name ?: oldCfg.employee,
                     dailyHours = hor ?: oldCfg.dailyHours,
@@ -373,21 +445,106 @@ object SeneSyncCore {
                     createdAt = fch ?: profile.createdAt
                 )
             }
-            if (!EmployeePayroll.saveConfig(app, cfg)) {
-                return ReverseApply(false, "no se pudo guardar la nómina")
+        } else null
+        if (newCfg != null && (newCfg.weeklySalaryCents <= 0L || newCfg.dailyHours !in 1..24 ||
+                newCfg.workDaysOfWeek.isEmpty())) {
+            return ReverseApply(false, "nómina inválida")
+        }
+        val oldSchedule = WorkerScheduleStore.get(app, emp)
+        if (he != null || hx != null || tol != null) {
+            val mergedHe = he ?: oldSchedule?.entryHour
+            val mergedHx = hx ?: oldSchedule?.exitHour
+            val mergedTol = tol ?: oldSchedule?.toleranceMin
+            // Horario incompleto sin nada guardado se ignora, como
+            // antes; horario completo pero inválido (entrada igual a
+            // salida) rechaza el TR entero antes de aplicar nada.
+            if (mergedHe != null && mergedHx != null && mergedTol != null && mergedHe == mergedHx) {
+                return ReverseApply(false, "HE y HX no pueden ser la misma hora")
             }
         }
+        // ---- Aplicar con vuelta atrás ----
+        val profilesBefore = WorkerProfiles.all(app)
+        val timeOffBefore = WorkerTimeOff.forWorker(app, emp)
+        val configHistoryBefore = EmployeePayroll.configHistorySnapshot(app)
+        fun rollback(): ReverseApply {
+            try { WorkerProfiles.restoreAll(app, profilesBefore) } catch (_: Exception) { }
+            try { EmployeePayroll.restoreConfig(app, emp, oldCfg) } catch (_: Exception) { }
+            try { EmployeePayroll.restoreConfigHistory(app, configHistoryBefore) } catch (_: Exception) { }
+            try { WorkerScheduleStore.restore(app, emp, oldSchedule) } catch (_: Exception) { }
+            try { WorkerTimeOff.restoreForWorker(app, emp, timeOffBefore) } catch (_: Exception) { }
+            return ReverseApply(false, "no se pudo guardar el TR completo; no se aplicó nada")
+        }
+        if (name != null || phone != null || fch != null) {
+            if (!WorkerProfiles.updateDetails(app, emp, name, phone, fch)) return rollback()
+        }
+        if (role != null && !WorkerProfiles.updateRole(app, emp, role)) return rollback()
+        if (act != null && !WorkerProfiles.setActive(app, emp, act == "1")) return rollback()
+        if (hasPin && !WorkerProfiles.applyPinHash(app, emp, pinSalt!!, pinHash!!)) return rollback()
+        if (newCfg != null && !EmployeePayroll.saveConfig(app, newCfg)) return rollback()
         // El horario se guarda y con él se calcula el retardo al iniciar
         // el turno (WorkerScheduleStore.lateMinutes); si viene incompleto
         // y no había nada guardado, se ignora sin fallar el TR: lo
-        // importante es el perfil.
+        // importante es el perfil. Si viene completo y no se puede
+        // guardar, el TR entero se vuelve atrás (M12).
         if (he != null || hx != null || tol != null) {
-            WorkerScheduleStore.save(app, emp, he, hx, tol)
+            val complete = (he ?: oldSchedule?.entryHour) != null &&
+                (hx ?: oldSchedule?.exitHour) != null && (tol ?: oldSchedule?.toleranceMin) != null
+            if (complete && !WorkerScheduleStore.save(app, emp, he, hx, tol)) return rollback()
         }
         if (fields.containsKey("VAC") || fields.containsKey("PER")) {
-            WorkerTimeOff.replaceForWorker(app, emp, WorkerTimeOffCore.desdeCamposTr(fields))
+            if (!WorkerTimeOff.replaceForWorker(app, emp, WorkerTimeOffCore.desdeCamposTr(fields))) {
+                return rollback()
+            }
+        }
+        // B11: el día quitado manda aunque la lista VAC/PER ya no lo
+        // traiga por viejo (replaceForWorker conserva días pasados):
+        // se quita después de reemplazar, con su goce.
+        if (qper != null &&
+            !WorkerTimeOff.removeDay(app, emp, WorkerTimeOffCore.Tipo.PERMISO, qper)) {
+            return rollback()
+        }
+        if (qvac != null &&
+            !WorkerTimeOff.removeDay(app, emp, WorkerTimeOffCore.Tipo.VACACIONES, qvac)) {
+            return rollback()
         }
         return ReverseApply(true)
+    }
+
+    /**
+     * M23: corrección de turno que baja de SeneAdmin (AE con COR=1,
+     * FCH=yyyy-MM-dd, INMS/OUTMS en ms; HX/OUTMS se omiten si sigue
+     * en curso). Se ramifica por COR=1 antes de cualquier AE normal:
+     * un AE sin COR en el camino inverso no es una corrección y no
+     * se aplica. Al guardar las horas corregidas, la salida
+     * anticipada y la nómina se recalculan solas (leen asistencia).
+     * Idempotente: reaplicar deja las mismas horas.
+     */
+    fun applyShiftCorrection(c: Context, fields: Map<String, String>): ReverseApply {
+        if (fields["COR"]?.trim() != "1") {
+            return ReverseApply(false, "AE sin COR=1 no es corrección de turno")
+        }
+        val app = c.applicationContext
+        val emp = fields["EMP"]?.trim().orEmpty()
+        if (emp.isBlank()) return ReverseApply(false, "corrección sin EMP")
+        if (WorkerProfiles.all(app).none { it.id == emp }) {
+            return ReverseApply(false, "trabajador no existe en VENTAS")
+        }
+        val date = fields["FCH"]?.trim().orEmpty()
+        if (!WorkerTimeOffCore.fechaValida(date)) {
+            return ReverseApply(false, "corrección sin fecha válida")
+        }
+        val inTs = fields["INMS"]?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+            ?: return ReverseApply(false, "corrección sin hora de entrada")
+        val outRaw = fields["OUTMS"]?.trim()?.takeIf { it.isNotBlank() }
+        val outTs = if (outRaw == null) 0L
+            else outRaw.toLongOrNull()?.takeIf { it > inTs }
+                ?: return ReverseApply(false, "corrección con salida inválida")
+        val motive = fields["MOT"]?.trim().orEmpty()
+        return if (EmployeePayroll.applyShiftCorrection(app, emp, date, inTs, outTs, motive)) {
+            ReverseApply(true)
+        } else {
+            ReverseApply(false, "no se pudo guardar la corrección de turno")
+        }
     }
 
     /**
@@ -427,9 +584,28 @@ object SeneSyncCore {
         val emp = fields["EMP"]?.trim().orEmpty()
         if (emp.isBlank()) return ReverseApply(false, "NP sin EMP")
         val period = fields["PER"]?.trim().orEmpty()
-        if (!Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(period)) return ReverseApply(false, "NP sin periodo válido")
-        val known = WorkerProfiles.all(app).any { it.id == emp } || EmployeePayroll.config(app, emp) != null
+        // M10 (auditoría 2026-12-27): fecha real y día de cierre del
+        // ciclo (el día de pago configurado; sábado por regla del
+        // dueño si no hay configuración). Cualquier otra fecha no se
+        // acepta como pago de una semana.
+        if (!WorkerTimeOffCore.fechaValida(period)) return ReverseApply(false, "NP sin periodo válido")
+        val cfg = EmployeePayroll.config(app, emp)
+        val known = WorkerProfiles.all(app).any { it.id == emp } || cfg != null
         if (!known) return ReverseApply(false, "trabajador no existe en VENTAS")
+        val periodMillis = try {
+            java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(period)?.time ?: 0L
+        } catch (_: Exception) { 0L }
+        val periodDow = java.util.Calendar.getInstance().apply { timeInMillis = periodMillis }
+            .get(java.util.Calendar.DAY_OF_WEEK)
+        if (periodDow != (cfg?.payDay ?: java.util.Calendar.SATURDAY)) {
+            return ReverseApply(false, "NP con periodo que no es el día de cierre")
+        }
+        // Primero liquidar préstamos/consumos aprobados de esa semana
+        // y después anotar el pago: si algo falla, el NP vuelve a bajar
+        // y reintentar deja lo mismo (idempotente).
+        if (!EmployeePayroll.markSettledForWeek(app, emp, period)) {
+            return ReverseApply(false, "no se pudieron liquidar los préstamos de la semana")
+        }
         return if (EmployeePayroll.markPayrollPaid(app, emp, period)) ReverseApply(true)
         else ReverseApply(false, "no se pudo anotar el pago de nómina")
     }
@@ -470,8 +646,12 @@ object SeneSyncCore {
     fun recordLoanDelivery(c: Context, entry: EmployeePayroll.Entry): Boolean {
         return try {
             val app = c.applicationContext
+            // A8 (auditoría 2026-12-27): idempotente. Si el movimiento
+            // ya quedó anotado (apagado tras anotarlo y antes de marcar
+            // entregado), no se anota otra vez: la caja baja una sola vez.
+            if (hasLoanDeliveryMove(app, entry)) return true
             val amount = entry.amountCents / 100.0
-            Store.addMove(app, JSONObject()
+            val saved = Store.addMove(app, JSONObject()
                 .put("type", "LOAN_DISBURSEMENT")
                 .put("ts", System.currentTimeMillis())
                 .put("time", SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale("es", "MX")).format(Date()))
@@ -485,7 +665,8 @@ object SeneSyncCore {
                 // podía distinguir un movimiento ya anotado de uno nuevo.
                 .put("entryId", entry.id)
                 .put("text", "PRÉSTAMO ENTREGADO A " + entry.employee + " | " + entry.reason + " | " + Store.money(amount) + " | Autorizado por el patrón | Descuento de nómina"))
-            true
+            // Verificado: solo se da por anotado si se puede releer.
+            saved && hasLoanDeliveryMove(app, entry)
         } catch (_: Exception) {
             false
         }
@@ -687,8 +868,10 @@ object SeneSyncCore {
     /**
      * Lógica común de la decisión del patrón sobre una solicitud en
      * espera (préstamo o consumo). Solo el préstamo mueve efectivo:
-     * en un consumo no hay revisión de caja, no hay movimiento
-     * LOAN_DISBURSEMENT y nunca se difiere (defer) la decisión.
+     * en un consumo no hay revisión de caja ni movimiento
+     * LOAN_DISBURSEMENT. La decisión solo se difiere (defer) si la
+     * caja no alcanza (préstamo) o si, al moverse al ciclo actual,
+     * todavía no cabe en el tope de ese ciclo (M16).
      */
     private fun applyRequestDecision(c: Context, fields: Map<String, String>, expectedType: String): ReverseApply {
         val decision = parseDecision(fields)
@@ -744,6 +927,16 @@ object SeneSyncCore {
                     return ReverseApply(false, "no se pudo marcar la entrega del préstamo", defer = true)
                 }
             }
+            // M18: ya entregado (préstamo con efectivo anotado, o
+            // consumo autorizado): confirmar la entrega a SeneAdmin
+            // (PR/CO con ENT=1) para que levante el bloqueo de pago.
+            // Si no se pudo encolar, la decisión queda en espera y
+            // vuelve a bajar: nunca se confirma sin avisar la entrega.
+            if (decision.approved &&
+                !SeneSync.emitDeliveryConfirmed(app, expectedType, entry.id, entry.employeeId)
+            ) {
+                return ReverseApply(false, "no se pudo encolar la confirmación de entrega", defer = true)
+            }
             return ReverseApply(true)
         }
         if (!decision.approved) {
@@ -778,21 +971,6 @@ object SeneSyncCore {
             }
             return ReverseApply(true)
         }
-        // R=S: autorizar. Solo el préstamo revisa la caja: si no
-        // alcanza, NO se marca nada y la decisión queda en espera
-        // (defer): el préstamo sigue PENDIENTE y vuelve a bajar solo
-        // en el próximo pull, cuando haya caja se aplica normal. La
-        // caja nunca queda en negativo. El consumo no revisa caja.
-        if (expectedType == EmployeePayroll.TYPE_LOAN) {
-            val cashCents = Store.moneyToCents(Store.cashBalance(app))
-            if (!EmployeePayroll.cashCovers(cashCents, entry.amountCents)) {
-                // M22: el patrón ya autorizó, pero el dinero no sale
-                // todavía. Se anota el aviso para que MIS SOLICITUDES
-                // lo muestre; se borra solo al aplicar la decisión.
-                EmployeePayroll.markDecisionDeferred(app, decision.entryId, "El patrón ya autorizó este préstamo, pero el dinero aún no se entrega porque la caja no alcanza. Se entrega en cuanto haya efectivo.")
-                return ReverseApply(false, "la caja no alcanza para entregar el préstamo", defer = true)
-            }
-        }
         // Ciclo en curso (decisión del dueño 2026-12-02 01:49 CST):
         // si la solicitud se pidió en un ciclo anterior y su semana
         // ya se pagó, la autorización se descuenta en ESTE ciclo,
@@ -803,22 +981,57 @@ object SeneSyncCore {
         val now = System.currentTimeMillis()
         val cfg = EmployeePayroll.config(app, entry.employeeId)
         val move = cfg?.let { EmployeePayroll.authorizedLoanCycle(app, entry.employeeId, entry.timestamp, it.payDay, now) }
-        // Primero se guarda la decisión y luego, solo en el préstamo,
-        // se anota el movimiento: si el teléfono se apagara justo
-        // entre los dos, el préstamo queda APROBADO sin entregar
-        // (resto de ese apagado, no un flujo: ver arriba).
-        if (!EmployeePayroll.updateRequestStatus(app, decision.entryId, EmployeePayroll.STATUS_APPROVED, decision.note, cashDelivered = if (expectedType == EmployeePayroll.TYPE_LOAN) true else null, newTimestamp = move?.first, newPeriodKey = move?.second)) {
-            return ReverseApply(false, "no se pudo guardar la decisión")
+        // M16 (auditoría 2026-12-27): si la solicitud se mueve al
+        // ciclo actual, ANTES de entregar se revisa el tope de ESTE
+        // ciclo (disponible ya con faltas/salidas y lo comprometido,
+        // A5). Si no cabe todavía, la decisión queda en espera y
+        // vuelve sola cuando el trabajador haya ganado más; el
+        // efectivo no sale contra un tope que no existe.
+        if (move != null && cfg != null) {
+            val cap = EmployeePayroll.capacity(app, entry.employeeId, now)
+            if (entry.amountCents > cap.availableCents) {
+                EmployeePayroll.markDecisionDeferred(app, decision.entryId,
+                    "El patrón ya autorizó esta solicitud, pero todavía no cabe en el límite de este periodo. Se aplica en cuanto haya límite disponible.")
+                return ReverseApply(false, "no cabe en el tope del ciclo actual", defer = true)
+            }
         }
-        if (expectedType != EmployeePayroll.TYPE_LOAN) return ReverseApply(true)
-        // B20: si no se puede anotar la entrega, NO se da por bueno:
-        // se marca sin entregar y la decisión queda en espera (defer)
-        // para que vuelva a bajar y la re-aplicación reintente la
-        // entrega (M27). Confirmar OK aquí dejaría el préstamo
-        // aprobado sin entregar para siempre, con la caja sin restar.
-        if (!recordLoanDelivery(app, entry)) {
-            EmployeePayroll.updateRequestStatus(app, decision.entryId, EmployeePayroll.STATUS_APPROVED, decision.note, cashDelivered = false)
-            return ReverseApply(false, "no se pudo anotar la entrega del préstamo", defer = true)
+        // R=S: autorizar. Solo el préstamo revisa la caja: si no
+        // alcanza, NO se marca nada y la decisión queda en espera
+        // (defer): el préstamo sigue PENDIENTE y vuelve a bajar solo
+        // en el próximo pull, cuando haya caja se aplica normal. La
+        // caja nunca queda en negativo. El consumo no revisa caja.
+        // A8 (auditoría 2026-12-27): primero se anota la salida de
+        // caja (idempotente por entryId) y DESPUÉS se marca
+        // entregado. Si el teléfono se apaga entre pasos, el
+        // reintento ve el movimiento ya anotado y solo marca
+        // entregado: nunca queda "entregado" sin que la caja bajara,
+        // ni baja dos veces.
+        if (expectedType == EmployeePayroll.TYPE_LOAN) {
+            if (!hasLoanDeliveryMove(app, entry)) {
+                val cashCents = Store.moneyToCents(Store.cashBalance(app))
+                if (!EmployeePayroll.cashCovers(cashCents, entry.amountCents)) {
+                    EmployeePayroll.markDecisionDeferred(app, decision.entryId, "El patrón ya autorizó este préstamo, pero el dinero aún no se entrega porque la caja no alcanza. Se entrega en cuanto haya efectivo.")
+                    return ReverseApply(false, "la caja no alcanza para entregar el préstamo", defer = true)
+                }
+                if (!recordLoanDelivery(app, entry)) {
+                    return ReverseApply(false, "no se pudo anotar la entrega del préstamo", defer = true)
+                }
+            }
+        }
+        if (!EmployeePayroll.updateRequestStatus(app, decision.entryId, EmployeePayroll.STATUS_APPROVED, decision.note, cashDelivered = if (expectedType == EmployeePayroll.TYPE_LOAN) true else null, newTimestamp = move?.first, newPeriodKey = move?.second)) {
+            // La caja ya bajó (préstamo) pero el estado no se guardó:
+            // queda en espera y el reintento no vuelve a anotar la
+            // salida (hasLoanDeliveryMove), solo marca el estado.
+            return ReverseApply(false, "no se pudo guardar la decisión", defer = expectedType == EmployeePayroll.TYPE_LOAN)
+        }
+        // M18: el efectivo ya salió (préstamo) / el consumo ya quedó
+        // autorizado: confirmar la entrega a SeneAdmin (PR/CO con
+        // ENT=1, D=<id>) para que levante el bloqueo de pago de esa
+        // semana. Si no se pudo encolar, la decisión queda en espera
+        // y al volver a bajar entra por "ya decidido" y reintenta
+        // solo la confirmación, sin sacar dinero otra vez.
+        if (!SeneSync.emitDeliveryConfirmed(app, expectedType, entry.id, entry.employeeId)) {
+            return ReverseApply(false, "no se pudo encolar la confirmación de entrega", defer = true)
         }
         return ReverseApply(true)
     }
@@ -853,6 +1066,10 @@ object SeneSync {
     private const val KEY_LAST_PACKAGE_BATCH = "last_package_batch"
     private const val KEY_LAST_ACK_TS = "last_ack_ts"
     private const val KEY_LAST_ACK_BATCH = "last_ack_batch"
+    private const val KEY_PAYROLL_RETRIES = "payroll_notice_retries"
+    // M18: ids de solicitud cuya entrega ya se confirmó a SeneAdmin
+    // (ENT=1 encolado una vez; SeneAdmin lo aplica idempotente por D).
+    private const val KEY_DELIVERY_CONFIRMED = "delivery_confirmed_ids"
     // M16/M17/M22 (auditoría 2026-12-07): eventos que el servidor
     // rechazó para siempre (en error terminal, inválidos o en
     // conflicto): se apartan de la cola para no reenviarlos y sus IDs
@@ -871,25 +1088,31 @@ object SeneSync {
 
     fun pendingCount(c: Context): Int = pending(c).size
 
-    private fun savePending(c: Context, events: List<String>) {
+    private fun savePending(c: Context, events: List<String>): Boolean {
         val a = JSONArray()
         events.forEach { a.put(it) }
-        prefs(c).edit().putString(KEY_EVENTS, a.toString()).apply()
+        // M14 (auditoría 2026-12-27): commit y relectura. Un aviso
+        // solo se da por encolado si de verdad quedó en la cola.
+        if (!prefs(c).edit().putString(KEY_EVENTS, a.toString()).commit()) return false
+        return pending(c) == events
     }
 
-    /** Encola un evento ya construido (sin duplicar su ID). Devuelve true si se agregó. */
+    /**
+     * Encola un evento ya construido (sin duplicar su ID). Devuelve
+     * true si quedó encolado y verificado, o si ya estaba encolado
+     * con ese ID (idempotente: reintentar no duplica ni falla).
+     */
     @Synchronized
     fun enqueue(c: Context, line: String): Boolean {
         val current = pending(c)
         val added = SeneSyncCore.dedupeAdd(current, line)
-        if (added.size == current.size) return false
-        savePending(c, added)
-        return true
+        if (added.size == current.size) return SeneSyncCore.eventIdOf(line).isNotBlank()
+        return savePending(c, added)
     }
 
-    /** Genera un ID único, construye el evento (con TS) y lo encola. Devuelve la línea o null. */
+    /** Genera un ID único y construye el evento (con TS), sin encolarlo. */
     @Synchronized
-    fun emit(c: Context, type: String, ts: Long, fields: List<Pair<String, String>>): String? {
+    fun buildEventLine(c: Context, type: String, ts: Long, fields: List<Pair<String, String>>): String {
         val p = prefs(c)
         val seq = p.getLong(KEY_SEQ, 0L) + 1
         // Sal aleatoria fija por teléfono (B21): se genera una sola vez
@@ -901,7 +1124,7 @@ object SeneSync {
             salt = kotlin.random.Random.nextLong(0L, 1000L)
             edit.putLong(KEY_ID_SALT, salt)
         }
-        edit.apply()
+        edit.commit()
         // CAJ: el saldo de caja viaja en CADA evento (dueño 2026-12-02
         // 00:56 CST), para que SeneAdmin sepa si la caja alcanza antes
         // de autorizar un préstamo. Solo con turno abierto: sin turno
@@ -912,10 +1135,16 @@ object SeneSync {
         val cash = Store.shift(c)?.let {
             SeneSyncCore.cashField(true, Store.moneyToCents(Store.cashBalance(c)))
         }
-        val line = SeneSyncCore.buildEvent(
+        return SeneSyncCore.buildEvent(
             SeneSyncCore.newEventId(ts, seq, salt), type,
             listOf("TS" to ts.toString()) + fields + listOfNotNull(cash)
         )
+    }
+
+    /** Construye el evento y lo encola verificado. Línea o null si no quedó encolado. */
+    @Synchronized
+    fun emit(c: Context, type: String, ts: Long, fields: List<Pair<String, String>>): String? {
+        val line = buildEventLine(c, type, ts, fields)
         return if (enqueue(c, line)) line else null
     }
 
@@ -936,6 +1165,14 @@ object SeneSync {
      * POST /sync/upload y aplica el ACK con POST /sync/status.
      */
     fun buildAndSavePackage(c: Context, installationId: String): String? {
+        // M14: avisos de nómina que no se pudieron encolar al pagar se
+        // reintentan antes de construir cada paquete.
+        try { flushPayrollNoticeRetries(c) } catch (_: Exception) { }
+        // M18: autorizaciones ya entregadas antes de este cambio (o
+        // cuya confirmación no se encoló) se confirman ahora, una
+        // sola vez por solicitud, para que SeneAdmin no deje la
+        // nómina de esa semana bloqueada para siempre.
+        try { flushDeliveryConfirmations(c) } catch (_: Exception) { }
         val events = pending(c)
         if (events.isEmpty()) return null
         val batch = nextBatch(c)
@@ -1011,12 +1248,38 @@ object SeneSync {
 
     // ---------- Emisores por operación ----------
 
-    /** Venta: D=ticket, P=código:cantidad,... TOT=total, EMP, TUR. */
-    fun emitSale(c: Context, ticketId: String, items: List<Pair<String, Int>>, total: Double, employeeId: String, shiftId: String, ts: Long): String? {
-        val p = items.filter { it.second > 0 }.joinToString(",") { it.first + ":" + it.second }
-        return emit(c, SeneSyncCore.T_SALE, ts, listOf(
-            "D" to ticketId, "P" to p, "TOT" to SeneSyncCore.money(total),
-            "EMP" to employeeId, "TUR" to shiftId))
+    /**
+     * Campos de una venta (A1, auditoría 2026-12-27): D=ticket,
+     * P=código:cantidad,... TOT=total, EMP, TUR. La venta libre viaja
+     * en P como `SENELIBRE:<renglones>` y cada renglón en LIB1, LIB2...
+     * como `nombre~centavos`, para que el detalle llegue a SeneAdmin y
+     * el evento nunca salga sin productos. Devuelve null si algún
+     * código o cantidad es inválido (B3).
+     */
+    fun saleFields(ticketId: String, items: List<Pair<String, Int>>, total: Double,
+                   employeeId: String, shiftId: String,
+                   freeItems: List<Pair<String, Long>> = emptyList(),
+                   catalog: List<Triple<String, String, Pair<Double, String>>> = emptyList()
+    ): List<Pair<String, String>>? {
+        val real = items.filter { it.second > 0 }
+        if (real.any { !SeneSyncCore.isValidProductCode(it.first) || !SeneSyncCore.isValidQty(it.second) }) return null
+        if (freeItems.any { it.second <= 0L }) return null
+        if (real.isEmpty() && freeItems.isEmpty()) return null
+        val parts = real.map { it.first + ":" + it.second } +
+            (if (freeItems.isNotEmpty()) listOf(SeneSyncCore.FREE_SALE_CODE + ":" + freeItems.size) else emptyList())
+        val det = SeneSyncCore.catalogDetailField(catalog)
+        return listOf(
+            "D" to ticketId, "P" to parts.joinToString(","),
+            "TOT" to SeneSyncCore.money(total), "EMP" to employeeId, "TUR" to shiftId
+        ) + SeneSyncCore.freeSaleFields(freeItems) +
+            (if (det.isNotBlank()) listOf("DET" to det) else emptyList())
+    }
+
+    /** Venta: ver [saleFields]. */
+    fun emitSale(c: Context, ticketId: String, items: List<Pair<String, Int>>, total: Double, employeeId: String, shiftId: String, ts: Long,
+                 freeItems: List<Pair<String, Long>> = emptyList()): String? {
+        val fields = saleFields(ticketId, items, total, employeeId, shiftId, freeItems) ?: return null
+        return emit(c, SeneSyncCore.T_SALE, ts, fields)
     }
 
     /** Corrección de venta (F-06): devolución o cambio de producto. Es un
@@ -1029,8 +1292,18 @@ object SeneSync {
      * ella solo el signo la delataba y SeneAdmin tenía que netear por
      * ticket para no contarla como venta. */
     fun emitSaleCorrection(c: Context, ticketId: String, items: List<Pair<String, Int>>, total: Double, employeeId: String, shiftId: String, ts: Long): String? {
-        val p = items.filter { it.second != 0 }.joinToString(",") { it.first + ":" + it.second }
-        return emit(c, SeneSyncCore.T_SALE, ts, listOf(
+        val line = saleCorrectionLine(c, ticketId, items, total, employeeId, shiftId, ts) ?: return null
+        return if (enqueue(c, line)) line else null
+    }
+
+    /** Línea de corrección de venta sin encolar (diario de venta, M4). */
+    fun saleCorrectionLine(c: Context, ticketId: String, items: List<Pair<String, Int>>, total: Double, employeeId: String, shiftId: String, ts: Long): String? {
+        val valid = items.filter { it.second != 0 }
+        if (valid.isEmpty() || valid.any {
+                !SeneSyncCore.isValidProductCode(it.first) || kotlin.math.abs(it.second) > SeneSyncCore.MAX_QTY
+            }) return null
+        val p = valid.joinToString(",") { it.first + ":" + it.second }
+        return buildEventLine(c, SeneSyncCore.T_SALE, ts, listOf(
             "D" to ticketId, "P" to p, "TOT" to SeneSyncCore.money(total),
             "EMP" to employeeId, "TUR" to shiftId, "COR" to "1"))
     }
@@ -1041,15 +1314,25 @@ object SeneSync {
      * recibir la mercancía; sin pago no viaja PAG y SeneAdmin no inventa
      * ninguno. No es un tipo nuevo: el servidor solo ve una IE.
      */
-    fun emitInventoryIn(c: Context, code: String, qty: Int, employeeId: String = "", payment: Double = 0.0): String? {
+    fun emitInventoryIn(c: Context, code: String, qty: Int, employeeId: String = "", payment: Double = 0.0,
+                        name: String = "", price: Double = 0.0, category: String = ""): String? {
+        if (!SeneSyncCore.isValidProductCode(code) || !SeneSyncCore.isValidQty(qty)) return null
         val now = System.currentTimeMillis()
+        // A2 (auditoría 2026-12-27): NOM/PRC/CAT opcionales. Si
+        // SeneAdmin no conoce el código, da de alta el producto con
+        // estos datos antes de sumar Q; si ya existe, no pisa su
+        // precio ni su categoría por una entrada.
         return emit(c, SeneSyncCore.T_INVENTORY_IN, now, listOfNotNull(
             "P" to code, "Q" to qty.toString(), "EMP" to employeeId,
-            if (payment > 0.0) "PAG" to SeneSyncCore.money(payment) else null))
+            if (payment > 0.0) "PAG" to SeneSyncCore.money(payment) else null,
+            if (name.isNotBlank() && price > 0.0) "NOM" to name else null,
+            if (name.isNotBlank() && price > 0.0) "PRC" to SeneSyncCore.money(price) else null,
+            if (name.isNotBlank() && price > 0.0) "CAT" to category else null))
     }
 
     /** Salida de inventario: P=código, Q=cantidad, EMP. */
     fun emitInventoryOut(c: Context, code: String, qty: Int, employeeId: String = ""): String? {
+        if (!SeneSyncCore.isValidProductCode(code) || !SeneSyncCore.isValidQty(qty)) return null
         val now = System.currentTimeMillis()
         return emit(c, SeneSyncCore.T_INVENTORY_OUT, now, listOf(
             "P" to code, "Q" to qty.toString(), "EMP" to employeeId))
@@ -1057,6 +1340,8 @@ object SeneSync {
 
     /** Stock inicial (primer inventario): fija la existencia en SeneAdmin (no suma). */
     fun emitStockInitial(c: Context, code: String, name: String, price: Double, category: String, stock: Int): String? {
+        if (!SeneSyncCore.isValidProductCode(code) || name.isBlank() || price <= 0.0 ||
+            stock !in 0..SeneSyncCore.MAX_QTY) return null
         val now = System.currentTimeMillis()
         return emit(c, SeneSyncCore.T_STOCK_INITIAL, now, listOf(
             "P" to code, "NOM" to name, "PRC" to SeneSyncCore.money(price),
@@ -1066,21 +1351,38 @@ object SeneSync {
     /** Producto eliminado por el patrón: P=código del producto. SeneAdmin
      * lo quita de su inventario (las ventas ya hechas no se borran). */
     fun emitProductDeleted(c: Context, code: String): String? {
+        if (!SeneSyncCore.isValidProductCode(code)) return null
         val now = System.currentTimeMillis()
         return emit(c, SeneSyncCore.T_PRODUCT_DELETED, now, listOf("P" to code))
     }
 
-    /** Cambio en el catálogo (precio y/o categoría actuales del producto). */
-    fun emitCatalog(c: Context, code: String, price: Double, category: String): String? {
+    /**
+     * Cambio en el catálogo (precio y/o categoría actuales). NOM
+     * opcional (A2): si SeneAdmin no conoce el código, lo da de alta
+     * con nombre, precio y categoría.
+     */
+    fun emitCatalog(c: Context, code: String, price: Double, category: String, name: String = ""): String? {
+        if (!SeneSyncCore.isValidProductCode(code) || price <= 0.0) return null
         val now = System.currentTimeMillis()
-        return emit(c, SeneSyncCore.T_CATALOG, now, listOf(
-            "P" to code, "PRC" to SeneSyncCore.money(price), "CAT" to category))
+        return emit(c, SeneSyncCore.T_CATALOG, now, listOfNotNull(
+            "P" to code, "PRC" to SeneSyncCore.money(price), "CAT" to category,
+            if (name.isNotBlank()) "NOM" to name else null))
     }
 
     /** Producto dañado: P=código, Q, M=motivo, D=ticket relacionado, EMP. */
     fun emitDamaged(c: Context, code: String, qty: Int, reason: String, ticketId: String, employeeId: String = ""): String? {
+        if (!SeneSyncCore.isValidProductCode(code) || !SeneSyncCore.isValidQty(qty)) return null
         val now = System.currentTimeMillis()
         return emit(c, SeneSyncCore.T_DAMAGED, now, listOf(
+            "P" to code, "Q" to qty.toString(), "M" to reason,
+            "D" to ticketId, "EMP" to employeeId))
+    }
+
+    /** Línea de producto dañado sin encolar (diario de venta, M4). */
+    fun damagedLine(c: Context, code: String, qty: Int, reason: String, ticketId: String, employeeId: String = ""): String? {
+        if (!SeneSyncCore.isValidProductCode(code) || !SeneSyncCore.isValidQty(qty)) return null
+        val now = System.currentTimeMillis()
+        return buildEventLine(c, SeneSyncCore.T_DAMAGED, now, listOf(
             "P" to code, "Q" to qty.toString(), "M" to reason,
             "D" to ticketId, "EMP" to employeeId))
     }
@@ -1129,11 +1431,98 @@ object SeneSync {
             "Q" to qty.toString(), "IMP" to SeneSyncCore.moneyCents(amountCents)))
     }
 
-    /** Pago de nómina: EMP, PER=periodo, NET=neto pagado. */
+    /**
+     * Pago de nómina: EMP, PER=periodo, NET=neto pagado. M14
+     * (auditoría 2026-12-27): si el aviso no se puede encolar, queda
+     * guardado para reintentar al construir el próximo paquete; nunca
+     * se da por avisado sin estar en la cola.
+     */
     fun emitPayroll(c: Context, employeeId: String, period: String, netCents: Long): String? {
         val now = System.currentTimeMillis()
-        return emit(c, SeneSyncCore.T_PAYROLL, now, listOf(
+        val line = emit(c, SeneSyncCore.T_PAYROLL, now, listOf(
             "EMP" to employeeId, "PER" to period, "NET" to SeneSyncCore.moneyCents(netCents)))
+        if (line == null) {
+            try {
+                val p = prefs(c)
+                val arr = JSONArray(p.getString(KEY_PAYROLL_RETRIES, "[]") ?: "[]")
+                val key = "$employeeId|$period"
+                var exists = false
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    if (o.optString("employeeId") + "|" + o.optString("period") == key) exists = true
+                }
+                if (!exists) arr.put(JSONObject()
+                    .put("employeeId", employeeId).put("period", period).put("netCents", netCents))
+                p.edit().putString(KEY_PAYROLL_RETRIES, arr.toString()).commit()
+            } catch (_: Exception) { }
+        }
+        return line
+    }
+
+    /** Reintenta encolar los avisos de nómina que quedaron guardados. */
+    @Synchronized
+    fun flushPayrollNoticeRetries(c: Context) {
+        val p = prefs(c)
+        val arr = try { JSONArray(p.getString(KEY_PAYROLL_RETRIES, "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
+        if (arr.length() == 0) return
+        val left = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val line = emit(c, SeneSyncCore.T_PAYROLL, System.currentTimeMillis(), listOf(
+                "EMP" to o.optString("employeeId"), "PER" to o.optString("period"),
+                "NET" to SeneSyncCore.moneyCents(o.optLong("netCents"))))
+            if (line == null) left.put(o)
+        }
+        p.edit().putString(KEY_PAYROLL_RETRIES, left.toString()).commit()
+    }
+
+    /**
+     * M18: confirma a SeneAdmin que lo autorizado ya se entregó:
+     * [EC] T=PR|CO|EMP=<trabajador>|D=<id solicitud>|ENT=1 (mismo
+     * tipo de la solicitud, sin tipo nuevo). Solo tras entregar el
+     * efectivo (préstamo) o autorizar el consumo. Se encola una sola
+     * vez por solicitud (ids guardados); true si quedó encolado o ya
+     * estaba confirmado. SeneAdmin lo aplica idempotente por D.
+     */
+    @Synchronized
+    fun emitDeliveryConfirmed(c: Context, entryType: String, entryId: String, employeeId: String): Boolean {
+        if (entryId.isBlank() || employeeId.isBlank()) return false
+        val type = when (entryType) {
+            EmployeePayroll.TYPE_LOAN -> SeneSyncCore.T_LOAN
+            EmployeePayroll.TYPE_CONSUMPTION -> SeneSyncCore.T_CONSUMPTION
+            else -> return false
+        }
+        val confirmed = try {
+            val a = JSONArray(prefs(c).getString(KEY_DELIVERY_CONFIRMED, "[]") ?: "[]")
+            List(a.length()) { a.optString(it) }.filter { it.isNotBlank() }
+        } catch (_: Exception) { emptyList() }
+        if (entryId in confirmed) return true
+        val line = emit(c, type, System.currentTimeMillis(), listOf(
+            "EMP" to employeeId, "D" to entryId, "ENT" to "1")) ?: return false
+        val kept = (confirmed + entryId).distinct().takeLast(500)
+        val a = JSONArray(); kept.forEach { a.put(it) }
+        // Si guardar la marca falla, el evento ya quedó encolado: un
+        // reintento emitiría otro ENT=1 y SeneAdmin lo aplica igual
+        // (idempotente por D), así que no se reporta fallo.
+        prefs(c).edit().putString(KEY_DELIVERY_CONFIRMED, a.toString()).commit()
+        return line.isNotBlank()
+    }
+
+    /**
+     * M18: confirma la entrega de autorizaciones ya entregadas que
+     * aún no se confirmaron (de antes de este cambio, su decisión ya
+     * se confirmó y no volverá a bajar). Préstamo: APROBADO con el
+     * efectivo ya entregado. Consumo: APROBADO. Una vez por solicitud.
+     */
+    @Synchronized
+    fun flushDeliveryConfirmations(c: Context) {
+        for (entry in EmployeePayroll.entries(c)) {
+            if (entry.status != EmployeePayroll.STATUS_APPROVED) continue
+            if (entry.type == EmployeePayroll.TYPE_LOAN && !entry.cashDelivered) continue
+            if (entry.type != EmployeePayroll.TYPE_LOAN &&
+                entry.type != EmployeePayroll.TYPE_CONSUMPTION) continue
+            emitDeliveryConfirmed(c, entry.type, entry.id, entry.employeeId)
+        }
     }
 
     /**

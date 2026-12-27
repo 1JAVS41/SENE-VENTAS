@@ -10,8 +10,10 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import androidx.appcompat.app.AlertDialog
 import androidx.core.app.NotificationCompat
@@ -54,9 +56,20 @@ object SeneNotifications {
      * 8203: el 8202 es solo para el permiso Bluetooth (A15). */
     const val NOTIFICATION_PERMISSION_REQUEST = 8203
 
-    private const val CHANNEL_ID = "sene_avisos"
+    // M24 (auditoría 2026-12-27): canal nuevo. Borrar y recrear el
+    // canal viejo con el mismo nombre no sube su importancia en
+    // Android (recuerda el ajuste anterior), así que el aviso podía
+    // quedarse en importancia normal en instalaciones viejas.
+    private const val CHANNEL_ID = "sene_avisos_v2"
+    private const val OLD_CHANNEL_ID = "sene_avisos"
     private const val PREFS = "sene_notificaciones_v1"
     private const val KEY_PERMISSION_ASKED = "permiso_preguntado"
+    private const val KEY_PERMISSION_LAST_ASKED_AT = "permiso_ultima_vez"
+    private const val KEY_EXACT_ALARM_LAST_ASKED_AT = "alarma_exacta_ultima_vez"
+    private const val KEY_ALARM_BOOT_COUNT = "alarma_arranques"
+    // M25/M26: volver a ofrecer el permiso como máximo cada 7 días.
+    const val PERMISSION_REOFFER_MILLIS = 7L * 24L * 60L * 60L * 1000L
+    private val lock = Any()
     private const val KEY_PENDING_DECISIONS = "decisiones_pendientes"
     private const val KEY_PENDING_CLOSE = "cierre_pendiente"
     private const val KEY_ALARM_SHIFT = "alarma_turno"
@@ -89,9 +102,10 @@ object SeneNotifications {
         try {
             val manager = c.applicationContext.getSystemService(NotificationManager::class.java)
                 ?: return
+            // M24: el canal viejo se borra; el nuevo nace en ALTA.
+            try { manager.deleteNotificationChannel(OLD_CHANNEL_ID) } catch (_: Exception) { }
             val existing = manager.getNotificationChannel(CHANNEL_ID)
-            if (existing != null && existing.importance >= NotificationManager.IMPORTANCE_HIGH) return
-            if (existing != null) manager.deleteNotificationChannel(CHANNEL_ID)
+            if (existing != null) return
             manager.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
@@ -175,14 +189,83 @@ object SeneNotifications {
         return id
     }
 
-    private fun decisionText(isLoan: Boolean, approved: Boolean): String = when {
-        isLoan && approved -> "Tu préstamo fue aprobado."
-        isLoan && !approved -> "Tu préstamo fue rechazado."
-        !isLoan && approved -> "Tu consumo fue aprobado."
-        else -> "Tu consumo fue rechazado."
+    // M28 (auditoría 2026-12-27): el aviso dice la cantidad y la hora
+    // de la decisión, para que un aviso tardío no parezca de ahora.
+    // Pura: se puede probar sin teléfono.
+    fun decisionText(
+        isLoan: Boolean,
+        approved: Boolean,
+        amountCents: Long = 0L,
+        eventAtMillis: Long = 0L
+    ): String {
+        val base = when {
+            isLoan && approved -> "Tu préstamo fue aprobado."
+            isLoan && !approved -> "Tu préstamo fue rechazado."
+            !isLoan && approved -> "Tu consumo fue aprobado."
+            else -> "Tu consumo fue rechazado."
+        }
+        val amount = if (amountCents > 0L) {
+            " Cantidad: $" + (amountCents / 100) + "." +
+                (amountCents % 100).toString().padStart(2, '0') + "."
+        } else ""
+        val time = if (eventAtMillis > 0L) {
+            " Hora: " + java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale("es", "MX"))
+                .format(java.util.Date(eventAtMillis)) + "."
+        } else ""
+        return base + amount + time
     }
 
-    private fun postDecision(c: Context, entryId: String, isLoan: Boolean, approved: Boolean) {
+    // M25/M26, pura: ¿toca volver a ofrecer un permiso? Solo si nunca
+    // se ofreció o ya pasaron 7 días desde la última vez.
+    fun shouldReofferPermission(lastAskedAtMillis: Long, nowMillis: Long): Boolean =
+        lastAskedAtMillis <= 0L || nowMillis - lastAskedAtMillis >= PERMISSION_REOFFER_MILLIS
+
+    // A11, pura: ¿hay que volver a programar la alarma de cierre?
+    // Sí si se fuerza (arranque), si cambió el turno o su hora, o si
+    // el teléfono se reinició desde que se programó (Android borra
+    // las alarmas al reiniciar aunque el turno guardado coincida).
+    fun alarmNeedsReschedule(
+        force: Boolean,
+        storedShiftId: String?,
+        storedEnd: Long,
+        storedBootCount: Int,
+        shiftId: String,
+        end: Long,
+        bootCount: Int
+    ): Boolean {
+        if (force) return true
+        if (storedShiftId != shiftId || storedEnd != end) return true
+        if (bootCount > 0 && storedBootCount != bootCount) return true
+        return false
+    }
+
+    // Pendiente de decisión guardado: id|tipo|respuesta|cantidad|hora.
+    // Los pendientes viejos de 3 partes se siguen leyendo.
+    fun encodePendingDecision(
+        entryId: String, isLoan: Boolean, approved: Boolean,
+        amountCents: Long, eventAtMillis: Long
+    ): String =
+        "$entryId|${if (isLoan) "PR" else "CO"}|${if (approved) "A" else "R"}|$amountCents|$eventAtMillis"
+
+    data class PendingDecision(
+        val entryId: String, val isLoan: Boolean, val approved: Boolean,
+        val amountCents: Long, val eventAtMillis: Long
+    )
+
+    fun decodePendingDecision(item: String): PendingDecision? {
+        val parts = item.split("|")
+        if (parts.size != 3 && parts.size != 5) return null
+        if (parts[0].isBlank()) return null
+        return PendingDecision(
+            entryId = parts[0],
+            isLoan = parts[1] == "PR",
+            approved = parts[2] == "A",
+            amountCents = if (parts.size == 5) parts[3].toLongOrNull() ?: 0L else 0L,
+            eventAtMillis = if (parts.size == 5) parts[4].toLongOrNull() ?: 0L else 0L
+        )
+    }
+
+    private fun postDecision(c: Context, entryId: String, isLoan: Boolean, approved: Boolean, amountCents: Long = 0L, eventAtMillis: Long = 0L) {
         val app = c.applicationContext
         ensureChannel(app)
         // L49 (auditoria 2026-12-07): sin CLEAR_TASK: mataba la pantalla
@@ -198,7 +281,9 @@ object SeneNotifications {
         val notification = NotificationCompat.Builder(app, CHANNEL_ID)
             .setSmallIcon(R.drawable.logo_sene_pv)
             .setContentTitle("SENE VENTAS")
-            .setContentText(decisionText(isLoan, approved))
+            .setContentText(decisionText(isLoan, approved, amountCents, eventAtMillis))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(decisionText(isLoan, approved, amountCents, eventAtMillis)))
+            .apply { if (eventAtMillis > 0L) { setWhen(eventAtMillis); setShowWhen(true) } }
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(pending)
             .setAutoCancel(true)
@@ -237,21 +322,28 @@ object SeneNotifications {
      * dado, la decisión queda guardada como pendiente (sin marcarse
      * como avisada) y se muestra cuando se dé el permiso.
      */
-    fun notifyDecision(c: Context, entryId: String, isLoan: Boolean, approved: Boolean) {
+    fun notifyDecision(
+        c: Context, entryId: String, isLoan: Boolean, approved: Boolean,
+        amountCents: Long = 0L, eventAtMillis: Long = System.currentTimeMillis()
+    ) {
         if (entryId.isBlank()) return
+        // M27: candado para que dos avisos a la vez no se pisen el
+        // número ni repitan la misma decisión.
+        synchronized(lock) {
         try {
             val p = prefs(c)
             if (p.getBoolean(decisionKey(entryId, approved), false)) return
             if (!canPostNotifications(c)) {
                 val pending = p.getStringSet(KEY_PENDING_DECISIONS, emptySet())?.toMutableSet()
                     ?: mutableSetOf()
-                pending.add("$entryId|${if (isLoan) "PR" else "CO"}|${if (approved) "A" else "R"}")
+                pending.add(encodePendingDecision(entryId, isLoan, approved, amountCents, eventAtMillis))
                 p.edit().putStringSet(KEY_PENDING_DECISIONS, pending).apply()
                 return
             }
-            postDecision(c, entryId, isLoan, approved)
+            postDecision(c, entryId, isLoan, approved, amountCents, eventAtMillis)
             p.edit().putBoolean(decisionKey(entryId, approved), true).apply()
         } catch (_: Exception) {
+        }
         }
     }
 
@@ -263,6 +355,7 @@ object SeneNotifications {
      */
     fun notifyCloseTime(c: Context, shiftId: String) {
         if (shiftId.isBlank()) return
+        synchronized(lock) {
         try {
             val p = prefs(c)
             if (p.getBoolean("close:$shiftId", false)) return
@@ -282,10 +375,12 @@ object SeneNotifications {
             p.edit().putBoolean("close:$shiftId", true).remove(KEY_PENDING_CLOSE).apply()
         } catch (_: Exception) {
         }
+        }
     }
 
     /** Muestra los avisos que quedaron pendientes por falta de permiso, si ya se puede. */
     fun flushPendingNotifications(c: Context) {
+        synchronized(lock) {
         try {
             val app = c.applicationContext
             if (!canPostNotifications(app)) return
@@ -296,18 +391,15 @@ object SeneNotifications {
             // dejar rastro.
             val malformed = mutableListOf<String>()
             for (item in pending) {
-                val parts = item.split("|")
-                if (parts.size != 3) {
+                val decoded = decodePendingDecision(item)
+                if (decoded == null) {
                     Log.w("SeneNotifications", "Aviso pendiente con formato inválido: $item")
                     malformed.add(item)
                     continue
                 }
-                val entryId = parts[0]
-                val isLoan = parts[1] == "PR"
-                val approved = parts[2] == "A"
-                if (p.getBoolean(decisionKey(entryId, approved), false)) continue
-                postDecision(app, entryId, isLoan, approved)
-                p.edit().putBoolean(decisionKey(entryId, approved), true).apply()
+                if (p.getBoolean(decisionKey(decoded.entryId, decoded.approved), false)) continue
+                postDecision(app, decoded.entryId, decoded.isLoan, decoded.approved, decoded.amountCents, decoded.eventAtMillis)
+                p.edit().putBoolean(decisionKey(decoded.entryId, decoded.approved), true).apply()
             }
             if (pending.isNotEmpty()) {
                 if (malformed.isEmpty()) p.edit().remove(KEY_PENDING_DECISIONS).apply()
@@ -338,36 +430,105 @@ object SeneNotifications {
             }
         } catch (_: Exception) {
         }
+        }
     }
 
     /**
-     * Pregunta el permiso de avisos UNA sola vez, con palabras
-     * sencillas, la primera vez que un aviso se podría mostrar. Solo
-     * en Android 13 en adelante (antes no se pide permiso). Si el
-     * trabajador dice que no, la app sigue igual: solo no muestra
-     * avisos. La respuesta llega a onNotificationPermissionResult.
+     * Pregunta el permiso de avisos con palabras sencillas. Solo en
+     * Android 13 en adelante (antes no se pide permiso). M25: si el
+     * trabajador dijo que no, se le vuelve a ofrecer como máximo cada
+     * 7 días, y si Android ya no deja pedirlo en la app, el botón abre
+     * los ajustes de avisos de SENE VENTAS. Si dice que no, la app
+     * sigue igual: solo no muestra avisos. M26: en la misma pasada,
+     * si la alarma exacta no está concedida y hay turno abierto, se
+     * ofrece el camino para concederla (sin apilar diálogos).
      */
     fun maybeAskForNotificationPermission(activity: Activity) {
         try {
-            if (Build.VERSION.SDK_INT < 33) return
             if (activity.isFinishing) return
             val p = prefs(activity)
-            if (p.getBoolean(KEY_PERMISSION_ASKED, false)) return
-            if (canPostNotifications(activity)) return
-            p.edit().putBoolean(KEY_PERMISSION_ASKED, true).apply()
+            val now = System.currentTimeMillis()
+            if (Build.VERSION.SDK_INT >= 33 && !canPostNotifications(activity)) {
+                val lastAsked = p.getLong(KEY_PERMISSION_LAST_ASKED_AT, 0L)
+                // Instalaciones de antes: solo consta que se preguntó.
+                val legacyAsked = p.getBoolean(KEY_PERMISSION_ASKED, false) && lastAsked == 0L
+                if (!legacyAsked && shouldReofferPermission(lastAsked, now)) {
+                    val askedBefore = p.getBoolean(KEY_PERMISSION_ASKED, false)
+                    p.edit().putBoolean(KEY_PERMISSION_ASKED, true)
+                        .putLong(KEY_PERMISSION_LAST_ASKED_AT, now).apply()
+                    val canAskInApp = !askedBefore ||
+                        activity.shouldShowRequestPermissionRationale(
+                            android.Manifest.permission.POST_NOTIFICATIONS
+                        )
+                    AlertDialog.Builder(activity)
+                        .setTitle("Avisos de SENE")
+                        .setMessage(
+                            "¿Quieres que SENE te avise en este teléfono cuando el patrón " +
+                                "apruebe o rechace tu préstamo o tu consumo, y cuando sea " +
+                                "hora de cerrar tu turno? Puedes cambiarlo después en los " +
+                                "ajustes del teléfono."
+                        )
+                        .setPositiveButton("Sí, avísame") { _, _ ->
+                            try {
+                                if (canAskInApp) {
+                                    activity.requestPermissions(
+                                        arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                                        NOTIFICATION_PERMISSION_REQUEST
+                                    )
+                                } else {
+                                    // Android ya no muestra el permiso en la
+                                    // app: se abre el ajuste de avisos.
+                                    activity.startActivity(
+                                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                            .putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                                    )
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                        .setNegativeButton("Ahora no", null)
+                        .show()
+                    return
+                }
+                if (legacyAsked) {
+                    // Se anota la fecha para reofrecer en 7 días, sin
+                    // preguntar de golpe al actualizar la app.
+                    p.edit().putLong(KEY_PERMISSION_LAST_ASKED_AT, now).apply()
+                }
+            }
+            maybeAskExactAlarmPermission(activity)
+        } catch (_: Exception) {
+        }
+    }
+
+    // M26: camino para conceder la alarma exacta. Sin ella el aviso de
+    // cierre usa alarma no exacta y puede sonar tarde; se ofrece como
+    // máximo cada 7 días y solo con turno abierto.
+    private fun maybeAskExactAlarmPermission(activity: Activity) {
+        try {
+            if (Build.VERSION.SDK_INT < 31) return
+            if (activity.isFinishing) return
+            val alarm = activity.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                ?: return
+            if (alarm.canScheduleExactAlarms()) return
+            if (Store.shift(activity) == null) return
+            val p = prefs(activity)
+            val now = System.currentTimeMillis()
+            if (!shouldReofferPermission(p.getLong(KEY_EXACT_ALARM_LAST_ASKED_AT, 0L), now)) return
+            p.edit().putLong(KEY_EXACT_ALARM_LAST_ASKED_AT, now).apply()
             AlertDialog.Builder(activity)
-                .setTitle("Avisos de SENE")
+                .setTitle("Aviso de cierre a tiempo")
                 .setMessage(
-                    "¿Quieres que SENE te avise en este teléfono cuando el patrón " +
-                        "apruebe o rechace tu préstamo o tu consumo, y cuando sea " +
-                        "hora de cerrar tu turno? Puedes cambiarlo después en los " +
-                        "ajustes del teléfono."
+                    "Para avisarte justo a la hora de cerrar tu turno, SENE necesita " +
+                        "permiso de alarma exacta. Sin ese permiso el aviso puede sonar tarde."
                 )
-                .setPositiveButton("Sí, avísame") { _, _ ->
+                .setPositiveButton("Dar permiso") { _, _ ->
                     try {
-                        activity.requestPermissions(
-                            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
-                            NOTIFICATION_PERMISSION_REQUEST
+                        activity.startActivity(
+                            Intent(
+                                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                Uri.parse("package:" + activity.packageName)
+                            )
                         )
                     } catch (_: Exception) {
                     }
@@ -451,7 +612,8 @@ object SeneNotifications {
             } else {
                 alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, end, pending)
             }
-            prefs(app).edit().putString(KEY_ALARM_SHIFT, shiftId).putLong(KEY_ALARM_END, end).apply()
+            prefs(app).edit().putString(KEY_ALARM_SHIFT, shiftId).putLong(KEY_ALARM_END, end)
+                .putInt(KEY_ALARM_BOOT_COUNT, bootCount(app)).apply()
         } catch (_: Exception) {
         }
     }
@@ -466,7 +628,16 @@ object SeneNotifications {
      * el permiso; con la pantalla de trabajo en primer plano el
      * diálogo ya cubre el caso, ver notifyCloseTime).
      */
-    fun ensureShiftEndScheduled(c: Context) {
+    private fun bootCount(c: Context): Int {
+        if (Build.VERSION.SDK_INT < 24) return 0
+        return try {
+            Settings.Global.getInt(c.contentResolver, Settings.Global.BOOT_COUNT, 0)
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    fun ensureShiftEndScheduled(c: Context, forceReschedule: Boolean = false) {
         try {
             val app = c.applicationContext
             val shift = Store.shift(app) ?: run {
@@ -483,8 +654,15 @@ object SeneNotifications {
                 return
             }
             val p = prefs(app)
-            if (p.getString(KEY_ALARM_SHIFT, null) == shiftId &&
-                p.getLong(KEY_ALARM_END, 0L) == end
+            // A11: tras reiniciar, Android borra la alarma aunque el
+            // turno guardado coincida; se reprograma igual.
+            if (!alarmNeedsReschedule(
+                    forceReschedule,
+                    p.getString(KEY_ALARM_SHIFT, null),
+                    p.getLong(KEY_ALARM_END, 0L),
+                    p.getInt(KEY_ALARM_BOOT_COUNT, 0),
+                    shiftId, end, bootCount(app)
+                )
             ) return
             scheduleShiftEnd(app, shift)
         } catch (_: Exception) {
@@ -512,7 +690,8 @@ object SeneNotifications {
                     pending.cancel()
                 }
             }
-            p.edit().remove(KEY_ALARM_SHIFT).remove(KEY_ALARM_END).apply()
+            p.edit().remove(KEY_ALARM_SHIFT).remove(KEY_ALARM_END)
+                .remove(KEY_ALARM_BOOT_COUNT).apply()
         } catch (_: Exception) {
         }
     }
@@ -555,7 +734,9 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
         try {
-            SeneNotifications.ensureShiftEndScheduled(context.applicationContext)
+            // A11: al arrancar se reprograma siempre; la alarma
+            // anterior ya no existe aunque el turno coincida.
+            SeneNotifications.ensureShiftEndScheduled(context.applicationContext, forceReschedule = true)
         } catch (_: Exception) {
         }
     }

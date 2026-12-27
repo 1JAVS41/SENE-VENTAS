@@ -28,6 +28,17 @@ class SeneFcmService : FirebaseMessagingService() {
             // Solo nos interesan los avisos de novedades [SYNC]. Cualquier
             // otro mensaje (si lo hubiera) se ignora sin hacer nada.
             if (message.data["type"] != "sync") return
+            // M27 (auditoría 2026-12-27): candado de push. Si ya hay
+            // una bajada en curso, no se abre otra a la vez (podía
+            // repetir avisos o pisar números); se anota que llegó otro
+            // aviso y se vuelve a bajar al terminar.
+            synchronized(pushLock) {
+                if (pullRunning) {
+                    pullAgain = true
+                    return
+                }
+                pullRunning = true
+            }
             Thread {
                 try {
                     // pullReverseProfiles es síncrono: nunca en el hilo
@@ -35,16 +46,36 @@ class SeneFcmService : FirebaseMessagingService() {
                     // no responde, la decisión queda pendiente y llega por
                     // los caminos que ya existen (al mandar un reporte o
                     // al abrir MIS SOLICITUDES).
-                    SyncTransport.pullReverseProfiles(
-                        applicationContext,
-                        ActivationApi.installationId(applicationContext)
-                    )
+                    while (true) {
+                        SyncTransport.pullReverseProfiles(
+                            applicationContext,
+                            ActivationApi.installationId(applicationContext)
+                        )
+                        synchronized(pushLock) {
+                            if (pullAgain) {
+                                pullAgain = false
+                            } else {
+                                pullRunning = false
+                                break
+                            }
+                        }
+                    }
                 } catch (_: Exception) {
+                    synchronized(pushLock) {
+                        pullRunning = false
+                        pullAgain = false
+                    }
                 }
             }.start()
         } catch (_: Exception) {
             // Nunca cerrar la app por un push.
         }
+    }
+
+    companion object {
+        private val pushLock = Any()
+        private var pullRunning = false
+        private var pullAgain = false
     }
 
     override fun onNewToken(token: String) {

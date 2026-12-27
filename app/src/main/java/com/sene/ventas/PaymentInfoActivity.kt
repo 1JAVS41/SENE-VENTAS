@@ -61,10 +61,17 @@ class PaymentInfoActivity : Activity() {
         root.addView(header)
 
         val folio = intent.getStringExtra("folio") ?: ActivationApi.pendingFolio(this)
-        val amountCents = intent.getIntExtra("amount_cents", ActivationApi.pendingAmount(this))
+        // B4: importe desconocido (0) no se convierte en otro importe;
+        // sin importe conocido no se abre ningún enlace de pago.
+        val amountCents = intent.getIntExtra("amount_cents", 0).takeIf { it > 0 }
+            ?: ActivationApi.pendingAmount(this)
         if (folio.isNotBlank()) {
             root.addView(TextView(this).apply {
-                text = "FOLIO: $folio\nIMPORTE: $" + String.format(java.util.Locale.US, "%.2f", amountCents / 100.0) + " MXN"
+                text = if (amountCents > 0) {
+                    "FOLIO: $folio\nIMPORTE: $" + String.format(java.util.Locale.US, "%.2f", amountCents / 100.0) + " MXN"
+                } else {
+                    "FOLIO: $folio\nIMPORTE: por confirmar"
+                }
                 textSize = 17f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
@@ -106,7 +113,7 @@ class PaymentInfoActivity : Activity() {
                 }
                 val url = stripeLinkFor(amountCents)
                 if (url == null) {
-                    Toast.makeText(this@PaymentInfoActivity, "Importe no reconocido", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@PaymentInfoActivity, "Todavía no se conoce el importe de tu solicitud. Vuelve a VINCULAR SENE VENTAS e inténtalo de nuevo.", Toast.LENGTH_LONG).show()
                     return@setOnClickListener
                 }
                 try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }

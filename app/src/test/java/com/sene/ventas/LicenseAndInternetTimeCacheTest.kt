@@ -169,4 +169,35 @@ class LicenseAndInternetTimeCacheTest {
         val trustedNow = 1_700_000_000_000L
         assertFalse(ActivationApi.gateAllowsLicense(trustedNow, licenseJson(false, true, "2023-01-01T00:00:00.000Z")))
     }
+
+    // M2 (auditoría 2026-12-27): ventana de gracia sin red acotada y
+    // fecha vacía que ya no se salta la comparación.
+
+    @Test
+    fun puerta_fechaVacia_noEntraAunqueDigaActiva() {
+        val now = 1_700_000_000_000L
+        assertFalse(ActivationApi.gateAllowsLicense(now, licenseJson(true, false, "")))
+        assertFalse(ActivationApi.gateAllowsLicense(null, licenseJson(true, false, "")))
+    }
+
+    @Test
+    fun gracia_dentroDe3DiasSinRed_entra() {
+        val now = 1_700_000_000_000L
+        assertTrue(ActivationApi.offlineGraceAllows(now - 2 * day, now, now + 20 * day))
+        assertTrue(ActivationApi.offlineGraceAllows(now - 3 * day, now, now + 20 * day))
+    }
+
+    @Test
+    fun gracia_masDe3DiasSinConfirmar_noEntra() {
+        val now = 1_700_000_000_000L
+        assertFalse(ActivationApi.offlineGraceAllows(now - 4 * day, now, now + 20 * day))
+        assertFalse(ActivationApi.offlineGraceAllows(0L, now, now + 20 * day))
+    }
+
+    @Test
+    fun gracia_vencidaNoEntraAunqueLaConfirmacionSeaReciente() {
+        val now = 1_700_000_000_000L
+        assertFalse(ActivationApi.offlineGraceAllows(now - hour, now, now - hour))
+        assertFalse(ActivationApi.offlineGraceAllows(now - hour, now, 0L))
+    }
 }

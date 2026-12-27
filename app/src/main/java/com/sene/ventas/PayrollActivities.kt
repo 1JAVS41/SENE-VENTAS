@@ -135,6 +135,7 @@ class PayrollLoanRequestsActivity:FragmentActivity(){
   root.addView(payText("Aquí ves qué decidió el patrón sobre cada préstamo y cada consumo que pediste. Si dice EN ESPERA, todavía no lo ha revisado: el préstamo no se descuenta y el dinero aún no se entregó; el consumo tampoco se descuenta.",14f))
   val solicitudes=EmployeePayroll.entries(this,workerId).filter{it.type==EmployeePayroll.TYPE_LOAN||it.type==EmployeePayroll.TYPE_CONSUMPTION}.sortedByDescending{it.timestamp}
   if(solicitudes.isEmpty()){root.addView(payText("Todavía no has pedido ningún préstamo ni consumo."));payShow(root);return}
+  val payDay=EmployeePayroll.config(this,workerId)?.payDay?:Calendar.SATURDAY
   solicitudes.forEach{e->
    val motivo=(e.reason.ifBlank{e.description}).ifBlank{"Sin motivo"}
    val note=if(e.status==EmployeePayroll.STATUS_REJECTED&&e.statusNote.isNotBlank())"\nMotivo del patrón: "+e.statusNote else ""
@@ -149,7 +150,7 @@ class PayrollLoanRequestsActivity:FragmentActivity(){
     e.type==EmployeePayroll.TYPE_LOAN&&e.status==EmployeePayroll.STATUS_APPROVED&&!e.cashDelivered->"\nAviso: el patrón ya autorizó este préstamo, pero el dinero aún no se entregó. Se entrega en cuanto haya efectivo en caja."
     else->""
    }
-   root.addView(payText(SimpleDateFormat("dd/MM/yyyy HH:mm",Locale("es","MX")).format(Date(e.timestamp))+" · "+e.periodKey+"\n"+(if(e.type==EmployeePayroll.TYPE_LOAN)"PRÉSTAMO" else "CONSUMO")+" · "+motivo+" · "+EmployeePayroll.money(e.amountCents)+"\n"+EmployeePayroll.entryStateText(e)+note+warning))
+   root.addView(payText(SimpleDateFormat("dd/MM/yyyy HH:mm",Locale("es","MX")).format(Date(e.timestamp))+" · Periodo terminado el "+EmployeePayroll.payrollWeekEndKey(e.timestamp,payDay)+"\n"+(if(e.type==EmployeePayroll.TYPE_LOAN)"PRÉSTAMO" else "CONSUMO")+" · "+motivo+" · "+EmployeePayroll.money(e.amountCents)+"\n"+EmployeePayroll.entryStateText(e)+note+warning))
   }
   payShow(root)
  }
@@ -199,7 +200,7 @@ class PayrollEmployeeActivity:FragmentActivity(){
   if(notDiscounted>0L)root.addView(payText("LO QUE NO CUPO EN EL TOPE\n"+EmployeePayroll.money(notDiscounted)+"\nNo se descuenta y no pasa a la siguiente semana."))
   root.addView(payText("TOTAL A RECIBIR\n"+EmployeePayroll.money(net),24f,true))
   root.addView(payText("HISTORIAL COMPLETO",17f,true))
-  EmployeePayroll.entries(this,employeeId).sortedByDescending{it.timestamp}.forEach{e->root.addView(payText(SimpleDateFormat("dd/MM/yyyy HH:mm",Locale("es","MX")).format(Date(e.timestamp))+" · "+e.periodKey+"\n"+(if(e.type==EmployeePayroll.TYPE_LOAN)"PRÉSTAMO" else "CONSUMO")+" · "+(e.reason.ifBlank{e.description})+" · "+EmployeePayroll.money(e.amountCents)+"\n"+EmployeePayroll.entryStateText(e)))}
+  EmployeePayroll.entries(this,employeeId).sortedByDescending{it.timestamp}.forEach{e->root.addView(payText(SimpleDateFormat("dd/MM/yyyy HH:mm",Locale("es","MX")).format(Date(e.timestamp))+" · Periodo terminado el "+EmployeePayroll.payrollWeekEndKey(e.timestamp,cfg.payDay)+"\n"+(if(e.type==EmployeePayroll.TYPE_LOAN)"PRÉSTAMO" else "CONSUMO")+" · "+(e.reason.ifBlank{e.description})+" · "+EmployeePayroll.money(e.amountCents)+"\n"+EmployeePayroll.entryStateText(e)))}
   payShow(root)
  }
  private fun dayName(d:Int)=listOf("","Domingo","Lunes","Martes","Miércoles","Jueves","Viernes","Sábado").getOrElse(d){"-"}
@@ -304,7 +305,8 @@ class PayrollAdminActivity:FragmentActivity(){
    if(profile==null){Toast.makeText(this,"Ese nombre ya existe o no se pudo guardar.",Toast.LENGTH_LONG).show();return@payButton}
    val cfg=EmployeePayroll.Config(profile.name,h!!,cents!!,chosen.size,EmployeePayroll.restDaysOfWeek(chosen).firstOrNull()?:Calendar.SUNDAY,Calendar.SUNDAY+pay.selectedItemPosition,chosen,profile.id,System.currentTimeMillis())
    if(!EmployeePayroll.saveConfig(this,cfg)){Toast.makeText(this,"El perfil se creó pero no se pudo guardar su configuración. Ábrelo en la lista para completarla.",Toast.LENGTH_LONG).show();draw();return@payButton}
-   try{SeneSync.emitWorkerProfile(this,profile,cfg)}catch(_:Exception){}
+   val profileNotice=try{SeneSync.emitWorkerProfile(this,profile,cfg)}catch(_:Exception){null}
+   if(profileNotice==null)Toast.makeText(this,"El trabajador se guardó en este teléfono, pero el aviso a SeneAdmin no se pudo encolar. Vuelve a guardar su configuración para reintentarlo.",Toast.LENGTH_LONG).show()
    // Envío inmediato: el perfil viaja luego luego, sin esperar el ciclo de 3 h.
    try{val sendId=ActivationApi.installationId(this);val sendPackage=SeneSync.buildAndSavePackage(this,sendId);if(sendPackage!=null)SyncTransport.sendPackageBestEffort(this,sendPackage,sendId)}catch(_:Exception){}
    val daysText=chosen.sortedBy{if(it==Calendar.SUNDAY)0 else it}.joinToString(", "){dayLabels[it].orEmpty()}
@@ -332,7 +334,7 @@ class PayrollAdminActivity:FragmentActivity(){
    val h=hours.text.toString().toIntOrNull();val s=parseAmount(salary.text.toString());val chosen=checks.filter{it.second.isChecked}.map{it.first}.toSet()
    if(h==null||h !in 1..24||s==null||s<=0||chosen.isEmpty()){Toast.makeText(this,"Revisa horas, sueldo y días laborables.",Toast.LENGTH_LONG).show();return@payButton}
    val cfg=EmployeePayroll.Config(profile.name,h,moneyCents(s),chosen.size,(Calendar.SUNDAY..Calendar.SATURDAY).firstOrNull{it !in chosen}?:Calendar.SUNDAY,Calendar.SUNDAY+pay.selectedItemPosition,chosen,profile.id,old?.createdAt?:System.currentTimeMillis())
-   if(EmployeePayroll.saveConfig(this,cfg)){try{WorkerProfiles.updateRole(this,selectedId,role.text.toString())}catch(_:Exception){};try{SeneSync.emitWorkerProfile(this,profile.copy(role=role.text.toString().trim()),cfg)}catch(_:Exception){};try{val sendId=ActivationApi.installationId(this);val sendPackage=SeneSync.buildAndSavePackage(this,sendId);if(sendPackage!=null)SyncTransport.sendPackageBestEffort(this,sendPackage,sendId)}catch(_:Exception){};Toast.makeText(this,"Nómina de "+profile.name+" guardada.",Toast.LENGTH_LONG).show();if(manage)drawEmployee(selectedId)else draw()}else Toast.makeText(this,"No se pudo guardar.",Toast.LENGTH_LONG).show()
+   if(EmployeePayroll.saveConfig(this,cfg)){try{WorkerProfiles.updateRole(this,selectedId,role.text.toString())}catch(_:Exception){};val profileNotice=try{SeneSync.emitWorkerProfile(this,profile.copy(role=role.text.toString().trim()),cfg)}catch(_:Exception){null};if(profileNotice==null)Toast.makeText(this,"La configuración se guardó en este teléfono, pero el aviso a SeneAdmin no se pudo encolar. Vuelve a guardarla para reintentarlo.",Toast.LENGTH_LONG).show();try{val sendId=ActivationApi.installationId(this);val sendPackage=SeneSync.buildAndSavePackage(this,sendId);if(sendPackage!=null)SyncTransport.sendPackageBestEffort(this,sendPackage,sendId)}catch(_:Exception){};Toast.makeText(this,"Nómina de "+profile.name+" guardada.",Toast.LENGTH_LONG).show();if(manage)drawEmployee(selectedId)else draw()}else Toast.makeText(this,"No se pudo guardar.",Toast.LENGTH_LONG).show()
   })
   val cfg=EmployeePayroll.config(this,selectedId)
   if(cfg!=null){
@@ -357,7 +359,7 @@ class PayrollAdminActivity:FragmentActivity(){
     root.addView(payText("NÓMINA PENDIENTE DE PAGO · Periodo terminado el "+pend.periodKey+"\nSueldo ganado: "+EmployeePayroll.money(pend.breakdown.grossCents)+"\nDescuentos: "+EmployeePayroll.money(pend.breakdown.absenceCents+pend.breakdown.earlyExitCents+pend.breakdown.loanCents+pend.breakdown.consumptionCents)+"\nTOTAL PENDIENTE: "+EmployeePayroll.money(pend.breakdown.netCents)+"\nTodavía no se confirma el pago.",18f,true))
    }
    root.addView(payText("HISTORIAL COMPLETO",17f,true))
-   EmployeePayroll.entries(this,selectedId).sortedByDescending{it.timestamp}.forEach{e->root.addView(payText(SimpleDateFormat("dd/MM/yyyy HH:mm",Locale("es","MX")).format(Date(e.timestamp))+" · "+e.periodKey+"\n"+(if(e.type==EmployeePayroll.TYPE_LOAN)"PRÉSTAMO" else "CONSUMO")+" · "+(e.reason.ifBlank{e.description})+" · "+EmployeePayroll.money(e.amountCents)+"\n"+EmployeePayroll.entryStateText(e)))}
+   EmployeePayroll.entries(this,selectedId).sortedByDescending{it.timestamp}.forEach{e->root.addView(payText(SimpleDateFormat("dd/MM/yyyy HH:mm",Locale("es","MX")).format(Date(e.timestamp))+" · Periodo terminado el "+EmployeePayroll.payrollWeekEndKey(e.timestamp,cfg.payDay)+"\n"+(if(e.type==EmployeePayroll.TYPE_LOAN)"PRÉSTAMO" else "CONSUMO")+" · "+(e.reason.ifBlank{e.description})+" · "+EmployeePayroll.money(e.amountCents)+"\n"+EmployeePayroll.entryStateText(e)))}
    val pendingToPay=pendingPayrolls.firstOrNull()
    val payPeriodText=if(pendingToPay!=null)"\nPeriodo: "+pendingToPay.periodKey+"\nTotal: "+EmployeePayroll.money(pendingToPay.breakdown.netCents) else ""
    // El botón solo sale cuando hay una nómina pendiente de pago: sin
