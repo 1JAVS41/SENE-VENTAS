@@ -51,14 +51,16 @@ class SeneFcmService : FirebaseMessagingService() {
                             applicationContext,
                             ActivationApi.installationId(applicationContext)
                         )
-                        synchronized(pushLock) {
+                        val done = synchronized(pushLock) {
                             if (pullAgain) {
                                 pullAgain = false
+                                false
                             } else {
                                 pullRunning = false
-                                break
+                                true
                             }
                         }
+                        if (done) break
                     }
                 } catch (_: Exception) {
                     synchronized(pushLock) {

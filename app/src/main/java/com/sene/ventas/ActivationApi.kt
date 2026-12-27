@@ -28,7 +28,7 @@ object ActivationApi {
     // Se vuelve a preguntar solo si no hay fecha, si vence en menos de 2 días,
     // o si pasaron más de 24 horas desde la última consulta.
     const val LICENSE_CHECK_INTERVAL_MILLIS = 24L * 60L * 60L * 1000L // 24 horas
-    const val LICENSE_NEAR_EXPIRY_MILLIS = 2L * 24L * 60L * 1000L // 2 días
+    const val LICENSE_NEAR_EXPIRY_MILLIS = 2L * 24L * 60L * 60L * 1000L // 2 días
 
     // M2 (auditoría 2026-12-27): ventana de gracia sin red, acotada.
     // Sin poder preguntar al servidor, la fecha guardada solo vale si

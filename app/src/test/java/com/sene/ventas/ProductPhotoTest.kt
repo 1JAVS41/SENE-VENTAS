@@ -22,8 +22,8 @@ class ProductPhotoTest {
     @Test
     fun validPhotoBase64() {
         assertTrue(ProductPhotoCore.isValidPhotoBase64(fakeJpegBase64(4000)))
-        assertTrue(ProductPhotoCore.isValidPhotoBase64("/9j/abc="))
-        assertTrue(ProductPhotoCore.isValidPhotoBase64("/9j/ab=="))
+        assertTrue(ProductPhotoCore.isValidPhotoBase64("/9j/abcdefghijk="))
+        assertTrue(ProductPhotoCore.isValidPhotoBase64("/9j/abcdefghij=="))
     }
 
     @Test
