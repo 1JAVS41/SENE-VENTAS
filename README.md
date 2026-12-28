@@ -6,4 +6,4 @@ El flujo de GitHub Actions **Compilar APK SENE VENTAS** se ejecuta al subir camb
 Las ventas y el inventario funcionan sin internet. La hora de internet y WhatsApp requieren conexión. El PIN de patrón se crea en el teléfono la primera vez que se entra a SOY PATRÓN.
 
 ## Versión y entrega
-La versión empezó en 3.0.0 y sube de 1 en 1 con contador propio de VENTAS (esta entrega: 3.0.9, código 30009; la página de descarga ya publica 3.0.8). La versión instalada se ve en la pantalla inicial y en el encabezado de las pantallas. La APK de entrega se compila en release, sin depuración, firmada con la llave permanente ya configurada en el flujo de compilación.
+La versión empezó en 3.0.0 y sube de 1 en 1 con contador propio de VENTAS (esta entrega: 3.0.10, código 30010, correcciones de nómina 2026-12-27). La versión instalada se ve en la pantalla inicial y en el encabezado de las pantallas. La APK de entrega se compila en release, sin depuración, firmada con la llave permanente ya configurada en el flujo de compilación.

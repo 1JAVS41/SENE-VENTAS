@@ -215,21 +215,34 @@ object EmployeePayroll {
      * inicio de turno. */
     @Synchronized fun recordShiftStart(c:Context,employeeId:String,ts:Long=System.currentTimeMillis(),shiftId:String=""):Int{
         if(employeeId.isBlank())return -1
-        val late=WorkerScheduleStore.get(c,employeeId)?.let{WorkerScheduleStore.lateMinutes(it,ts)}?:0
         val key=dateKey(ts);val all=attendance(c).toMutableList()
-        // Si ya hay un turno abierto ese día, no se crea otro ni se manda
-        // otro marcaje de entrada: es el mismo turno (por ejemplo, si se
-        // tocó dos veces INICIAR TURNO). El segundo turno del día solo se
+        // Si ya hay un turno abierto ese día, no se crea otro: es el
+        // mismo turno (por ejemplo, si se tocó dos veces INICIAR TURNO
+        // o si el primer intento guardó la asistencia pero el aviso AE
+        // no se pudo encolar). Nómina 2026-12-27: el reintento VUELVE
+        // a emitir el AE con la hora ORIGINAL de entrada; si el AE ya
+        // se había encolado, SeneSync lo reconoce por su clave
+        // (trabajador+hora) y no duplica. Antes el reintento devolvía
+        // el retardo sin emitir nada y la entrada se perdía para
+        // SeneAdmin para siempre. El segundo turno del día solo se
         // guarda cuando el anterior ya se cerró.
-        if(all.any{it.employeeId==employeeId&&it.date==key&&it.startedAt>0L&&it.closedAt==0L})return late
+        val existing=all.firstOrNull{it.employeeId==employeeId&&it.date==key&&it.startedAt>0L&&it.closedAt==0L}
+        if(existing!=null){
+            val lateExisting=WorkerScheduleStore.get(c,employeeId)?.let{WorkerScheduleStore.lateMinutes(it,existing.startedAt)}?:0
+            val queuedExisting=SeneSync.emitAttendanceIn(c,employeeId,shiftId.ifBlank{Store.shift(c)?.optString("shiftId").orEmpty()},existing.startedAt,lateExisting)
+            return if(queuedExisting!=null)lateExisting else -1
+        }
+        val late=WorkerScheduleStore.get(c,employeeId)?.let{WorkerScheduleStore.lateMinutes(it,ts)}?:0
         all.add(Attendance(employeeId,key,ts,0L))
         val ok=saveAttendance(c,all)
         if(!ok)return -1
         // M13/M14 (auditoría 2026-12-27): el marcaje AE debe quedar
         // ENCOLADO y verificado; si no se pudo encolar, el inicio se
         // reporta como fallido para que quien llama no dé el turno por
-        // iniciado en silencio. La asistencia local ya quedó guardada:
-        // un reintento la reconoce (turno abierto ese día) y no duplica.
+        // iniciado en silencio. La asistencia local ya quedó guardada
+        // y el aviso queda en la lista de reintentos de SeneSync: un
+        // reintento lo reconoce (turno abierto ese día), reemite el
+        // AE original y no duplica la asistencia.
         val queued=SeneSync.emitAttendanceIn(c,employeeId,shiftId.ifBlank{Store.shift(c)?.optString("shiftId").orEmpty()},ts,late)
         return if(queued!=null)late else -1
     }
@@ -248,14 +261,20 @@ object EmployeePayroll {
         if(open.isNotEmpty()){
             for(i in open)all[i]=all[i].copy(closedAt=ts,closureReason=reason,closureSource=source,completedWorkday=completedWorkday)
         } else {
-            // M13 (auditoría 2026-12-27): un reintento de cierre tras un
-            // error debe actualizar la hora REAL de cierre de ESTE turno
-            // (identificado por su hora de inicio), no quedarse con la
-            // hora del primer intento. Solo si la hora es la misma es el
-            // mismo cierre y no se emite otra salida.
             val i=if(shiftStartedAt>0L)all.indexOfFirst{it.employeeId==employeeId&&it.startedAt==shiftStartedAt}
                   else all.indexOfFirst{it.employeeId==employeeId&&it.date==key}
-            if(i>=0&&all[i].closedAt>0L&&all[i].closedAt==ts)return true
+            // Nómina 2026-12-27: si ESTE turno ya quedó cerrado en un
+            // intento anterior, el reintento conserva la hora ORIGINAL
+            // de cierre (no la mueve a la hora del reintento, que
+            // inflaba la duración) y VUELVE a emitir el AS original:
+            // si el AS ya se había encolado, SeneSync lo reconoce por
+            // su clave (trabajador+hora) y no duplica; si el primer
+            // AS no se pudo encolar, este reintento lo encola. Antes,
+            // con la misma hora devolvía true sin emitir nada y la
+            // salida se perdía para SeneAdmin para siempre.
+            if(i>=0&&all[i].closedAt>0L){
+                return SeneSync.emitAttendanceOut(c,employeeId,Store.shift(c)?.optString("shiftId").orEmpty(),all[i].closedAt,all[i].closureReason)!=null
+            }
             if(i>=0)all[i]=all[i].copy(closedAt=ts,closureReason=reason,closureSource=source,completedWorkday=completedWorkday) else all.add(Attendance(employeeId,key,shiftStartedAt,ts,reason,source,completedWorkday))
         }
         val ok=saveAttendance(c,all)
@@ -369,7 +388,9 @@ object EmployeePayroll {
         // en el neto): el viernes de pago ya no se reinicia el conteo.
         val start=payrollWeekStartMillis(ts,cfg.payDay)
         val all=attendance(c).filter{it.employeeId==employeeId}
-        val attended=all.filter{it.startedAt>0}.map{it.date}.toSet()
+        // La madrugada trabajada cuenta como asistencia de ese día
+        // (turno que cruza medianoche), no solo la fecha de inicio.
+        val attended=attendedDates(cfg.dailyHours,employeeId,all,ts)
         val firstShift=all.filter{it.startedAt>0L}.minOfOrNull{it.startedAt}?:0L
         return countAbsences(start,created,ts,cfg.workDaysOfWeek,attended,WorkerTimeOff.diasCubiertos(c,employeeId),firstShift)
     }
@@ -398,10 +419,12 @@ object EmployeePayroll {
         return (weeklySalaryCents+workDays/2)/workDays
     }
     /**
-     * Descuento por faltas, redondeado POR DÍA (no sobre el total):
+     * Valor de las faltas, redondeado POR DÍA (no sobre el total):
      * cada falta vale la tarifa diaria redondeada. $2,500 / 6 días =
-     * $416.67 por falta; 2 faltas = $833.34 (SeneAdmin redondea una
-     * sola vez sobre el total y da $833.33, un centavo menos).
+     * $416.67 por falta; 2 faltas = $833.34. Nómina 2026-12-27
+     * (decisión del dueño 1): ese valor YA está reflejado en el
+     * bruto (el día faltado vale $0), así que NO se resta otra vez
+     * en el neto ni ocupa el tope del 50%. Queda como información.
      */
     fun absenceDeductionCents(weeklySalaryCents:Long,workDays:Int,absenceCount:Int):Long{
         if(absenceCount<=0)return 0L
@@ -409,15 +432,79 @@ object EmployeePayroll {
     }
 
     /**
-     * Cierre anticipado POR DÍA (regla canónica, igual en SeneAdmin):
-     * se suman todos los turnos del día; solo los días con todos los
-     * turnos cerrados pueden generar descuento; un día con un turno
-     * todavía abierto NO genera ese descuento (sus minutos ya cuentan
-     * como parcial del día en lo devengado). Un turno partido 4 h + 4 h
-     * el mismo día suma 8 h y da $0 de descuento. Lo que falta de menos
-     * de 1 minuto se ignora (se trunca, no se redondea hacia arriba).
-     * El descuento de cada día se redondea por día, no sobre el total.
-     * Lógica pura, sin teléfono: se prueba sin Context.
+     * Intervalos trabajados por día calendario (nómina 2026-12-27,
+     * decisiones del dueño 2 y 3). Pura, sin teléfono.
+     *
+     * - Cada registro acredita como máximo UNA jornada en total
+     *   (desde su entrada): un turno olvidado que sigue abierto tras
+     *   jornada+4 h acredita el día completo, no $0 y no varios días;
+     *   cerrarlo tarde acredita lo mismo, sin descuento extra.
+     * - Los minutos se acreditan al día calendario donde caen: un
+     *   turno sábado 22:00 a domingo 06:00 acredita 2 h al sábado y
+     *   6 h al domingo, así las horas del domingo no se pierden al
+     *   cerrar el ciclo el sábado: entran en el ciclo siguiente.
+     * - Los intervalos traslapados se UNEN antes de acreditar: dos
+     *   registros que se cruzan no inflan el día.
+     * - Un cierre futuro no acredita más allá de ahora; un registro
+     *   solo con cierre y sin entrada no acredita nada.
+     * Devuelve milisegundos unidos por fecha (yyyy-MM-dd), sin tope
+     * por día: el tope de jornada por día lo pone quien acredita.
+     */
+    fun workedMillisByDate(dailyHours:Int,employeeId:String,attendance:List<Attendance>,nowMillis:Long):Map<String,Long>{
+        if(dailyHours<=0||employeeId.isBlank())return emptyMap()
+        val dayMillis=dailyHours*3600000L
+        val segments=HashMap<String,MutableList<Pair<Long,Long>>>()
+        for(r in attendance){
+            if(r.employeeId!=employeeId||r.startedAt<=0L)continue
+            val rawEnd=if(r.closedAt>0L)minOf(r.closedAt,nowMillis) else nowMillis
+            if(rawEnd<=r.startedAt)continue
+            // Tope de una jornada por registro (turno olvidado o
+            // cierre tardío: día completo máximo, nunca varios días).
+            val end=minOf(rawEnd,r.startedAt+dayMillis)
+            var cur=r.startedAt
+            while(cur<end){
+                val cal=Calendar.getInstance().apply{timeInMillis=cur;set(Calendar.HOUR_OF_DAY,0);set(Calendar.MINUTE,0);set(Calendar.SECOND,0);set(Calendar.MILLISECOND,0);add(Calendar.DAY_OF_YEAR,1)}
+                val segEnd=minOf(end,cal.timeInMillis)
+                if(segEnd>cur)segments.getOrPut(dateKey(cur)){mutableListOf()}.add(cur to segEnd)
+                cur=segEnd
+            }
+        }
+        val out=HashMap<String,Long>()
+        for((date,list) in segments){
+            // Unión de intervalos traslapados del día.
+            val sorted=list.sortedBy{it.first}
+            var total=0L;var curStart=sorted.first().first;var curEnd=sorted.first().second
+            for(i in 1 until sorted.size){
+                val (a,b)=sorted[i]
+                if(a<=curEnd){if(b>curEnd)curEnd=b}
+                else{total+=curEnd-curStart;curStart=a;curEnd=b}
+            }
+            total+=curEnd-curStart
+            out[date]=total
+        }
+        return out
+    }
+    /** Fechas con tiempo trabajado acreditado (para faltas: la
+     * madrugada del día siguiente sí cuenta como asistencia de ese
+     * día). Pura. */
+    fun attendedDates(dailyHours:Int,employeeId:String,attendance:List<Attendance>,nowMillis:Long):Set<String> =
+        workedMillisByDate(dailyHours,employeeId,attendance,nowMillis).keys
+
+    /**
+     * Salida anticipada POR DÍA DE INICIO, solo como información de
+     * minutos (nómina 2026-12-27, decisión del dueño 1): el día corto
+     * ya vale menos en el bruto porque solo se paga el tiempo
+     * realmente trabajado, así que estos minutos NO se descuentan
+     * otra vez ni ocupan el tope del 50%. [EarlyExitDay.deductionCents]
+     * es el valor de ese tiempo no trabajado (ya reflejado en el
+     * bruto menor), no un descuento adicional.
+     * Se suman los turnos que empezaron ese día, uniendo traslapados
+     * y con tope de una jornada por registro: un turno nocturno
+     * completo 22:00-06:00 no genera minutos faltantes, y un turno
+     * olvidado acredita su jornada y tampoco. Solo los días con
+     * todos los turnos cerrados (o ya olvidados) cuentan; un turno
+     * en curso no genera faltante todavía. Lo que falta de menos de
+     * 1 minuto se ignora. Pura, sin teléfono.
      */
     data class EarlyExitDay(val date:String,val missingMinutes:Long,val deductionCents:Long)
     fun earlyExitByDay(weeklySalaryCents:Long,workDays:Int,dailyHours:Int,employeeId:String,attendance:List<Attendance>,firstDate:String,lastDate:String,nowMillis:Long):List<EarlyExitDay>{
@@ -426,32 +513,41 @@ object EmployeePayroll {
         val denom=workDays.toLong()*dailyHours.toLong()*60L
         val byDate=attendance.filter{it.employeeId==employeeId&&it.startedAt>0L&&it.date>=firstDate&&it.date<=lastDate}.groupBy{it.date}
         return byDate.mapNotNull{(date,records)->
-            // Un turno abierto ese día cancela el descuento del día,
-            // SALVO turno olvidado (M15, auditoría 2026-12-27): abierto
-            // más allá de la jornada + 4 h de gracia ya no es "sigue
-            // trabajando", es un cierre que nunca se hizo. Ese día no
-            // acredita tiempo (ver earnedSoFarCents) y sí genera el
-            // descuento por el tiempo no comprobado, igual que una
-            // salida anticipada de todo el día. Un turno nocturno en
-            // curso (dentro de jornada + gracia) no se toca.
-            val forgotten=records.any{it.closedAt<=0L&&nowMillis>it.startedAt+required+4*3600000L}
-            if(records.any{it.closedAt<=0L}&&!forgotten)return@mapNotNull null
+            // Turno en curso (dentro de jornada + 4 h de gracia): el
+            // día todavía no genera faltante. Turno olvidado (abierto
+            // más allá de jornada + 4 h): acredita su jornada (ver
+            // workedMillisByDate) y no genera descuento extra.
+            val inProgress=records.any{it.closedAt<=0L&&nowMillis<=it.startedAt+required+4*3600000L}
+            if(inProgress)return@mapNotNull null
+            // Unión de los intervalos de los turnos de ese día, cada
+            // uno con tope de una jornada desde su entrada.
+            val intervals=records.mapNotNull{r->
+                val rawEnd=if(r.closedAt>0L)minOf(r.closedAt,nowMillis) else nowMillis
+                val end=minOf(rawEnd,r.startedAt+required)
+                if(end>r.startedAt)r.startedAt to end else null
+            }.sortedBy{it.first}
             var worked=0L
-            for(r in records){
-                if(r.closedAt<=0L)continue
-                val end=minOf(r.closedAt,nowMillis);if(end>r.startedAt)worked+=(end-r.startedAt)
+            if(intervals.isNotEmpty()){
+                var curStart=intervals.first().first;var curEnd=intervals.first().second
+                for(i in 1 until intervals.size){
+                    val (a,b)=intervals[i]
+                    if(a<=curEnd){if(b>curEnd)curEnd=b}
+                    else{worked+=curEnd-curStart;curStart=a;curEnd=b}
+                }
+                worked+=curEnd-curStart
             }
-            val missing=required-worked
+            val missing=required-minOf(worked,required)
             if(missing<60000L)return@mapNotNull null
             val minutes=missing/60000L
-            val deduction=((weeklySalaryCents*minutes+denom/2)/denom).coerceAtLeast(0L)
-            EarlyExitDay(date,minutes,deduction)
+            val value=((weeklySalaryCents*minutes+denom/2)/denom).coerceAtLeast(0L)
+            EarlyExitDay(date,minutes,value)
         }.sortedBy{it.date}
     }
-    /** Minutos que faltaron por cierres anticipados, por día. */
+    /** Minutos que faltaron por cierres anticipados, por día de inicio. */
     fun earlyExitMinutes(weeklySalaryCents:Long,workDays:Int,dailyHours:Int,employeeId:String,attendance:List<Attendance>,firstDate:String,lastDate:String,nowMillis:Long):Long=
         earlyExitByDay(weeklySalaryCents,workDays,dailyHours,employeeId,attendance,firstDate,lastDate,nowMillis).sumOf{it.missingMinutes}
-    /** Descuento por cierres anticipados, redondeado por día. */
+    /** Valor del tiempo no trabajado por cierres anticipados. Ya está
+     * reflejado en el bruto menor: NO se resta otra vez (decisión 1). */
     fun earlyExitDeductionCents(weeklySalaryCents:Long,workDays:Int,dailyHours:Int,employeeId:String,attendance:List<Attendance>,firstDate:String,lastDate:String,nowMillis:Long):Long=
         earlyExitByDay(weeklySalaryCents,workDays,dailyHours,employeeId,attendance,firstDate,lastDate,nowMillis).sumOf{it.deductionCents}
     /** Minutos que faltaron por cierres anticipados en la semana en curso. */
@@ -460,7 +556,8 @@ object EmployeePayroll {
         val weekEnd=payrollWeekEndMillis(ts,cfg.payDay);val weekStart=payrollWeekStartMillis(ts,cfg.payDay)
         return earlyExitMinutes(cfg.weeklySalaryCents,cfg.workDays,cfg.dailyHours,employeeId,attendance(c),dateKey(weekStart),dateKey(weekEnd),ts)
     }
-    /** Descuento por cierres anticipados en la semana en curso. */
+    /** Valor del tiempo no trabajado por cierres anticipados en la
+     * semana en curso (información; no es descuento adicional). */
     fun earlyExitDeductionCents(c:Context,employeeId:String,ts:Long=System.currentTimeMillis()):Long{
         val cfg=config(c,employeeId)?:return 0L
         val weekEnd=payrollWeekEndMillis(ts,cfg.payDay);val weekStart=payrollWeekStartMillis(ts,cfg.payDay)
@@ -519,10 +616,10 @@ object EmployeePayroll {
      * con registro vale según los minutos trabajados (un día completo =
      * sueldo semanal / días laborables; un día corto vale menos; el día
      * en curso vale los minutos que lleva hasta ahora). Las faltas no
-     * generan nada y las salidas anticipadas ya vienen descontadas
-     * porque el día corto vale menos. Por eso el tope ya trae
-     * descontadas las faltas y los cierres anticipados antes del
-     * préstamo o consumo: se descuentan del mismo 50%, no después.
+     * generan nada y el día corto vale menos: falta, retardo y salida
+     * anticipada ya redujeron el bruto UNA vez y no se restan otra
+     * vez ni ocupan el tope del 50% (decisión del dueño 2026-12-27).
+     * El tope del 50% es solo para préstamos y consumos aprobados.
      * Sin horas extra con pago aparte en el código: las horas de más
      * de un día solo cuentan hasta el valor de ese día, y el total
      * nunca pasa del sueldo semanal. Un turno que quedó abierto
@@ -544,30 +641,20 @@ object EmployeePayroll {
         if(weeklySalaryCents<=0L||workDays<=0||dailyHours<=0||employeeId.isBlank())return 0L
         val first=dateKey(periodStartMillis);val today=dateKey(nowMillis)
         val dayMillis=dailyHours*3600000L;val weekMillis=workDays.toLong()*dayMillis
-        val byDate=attendance.filter{it.employeeId==employeeId&&it.startedAt>0L&&it.date>=first&&it.date<=today}
-            .groupBy{it.date}
+        // Minutos por día calendario, traslapados unidos y cada
+        // registro con tope de una jornada (ver workedMillisByDate):
+        // turno olvidado acredita el día, la madrugada del domingo
+        // entra en el ciclo del domingo y dos registros cruzados no
+        // inflan el día. Cada día vale como máximo una jornada.
+        val byDate=workedMillisByDate(dailyHours,employeeId,attendance,nowMillis)
+            .filterKeys{it>=first&&it<=today}
         var total=0L
-        for((_,records) in byDate){
-            var millis=0L
-            for(r in records){
-                // M15 (auditoría 2026-12-27): turno olvidado abierto
-                // más allá de la jornada + 4 h de gracia no acredita
-                // el día completo: sin cierre no hay tiempo comprobado
-                // y no se paga como si hubiera trabajado todo el día.
-                // Al cerrarlo de verdad (aunque sea tarde) el registro
-                // cerrado vuelve a acreditar su tiempo, con el tope de
-                // un día de siempre. El turno en curso, incluido el
-                // nocturno que cruza medianoche, acredita sus minutos.
-                if(r.closedAt<=0L&&nowMillis>r.startedAt+dayMillis+4*3600000L)continue
-                // El cierre nunca acredita más allá de ahora: una hora
-                // de cierre futura (reloj mal puesto) no genera nada.
-                val end=if(r.closedAt>0L)minOf(r.closedAt,nowMillis) else nowMillis
-                if(end>r.startedAt)millis+=(end-r.startedAt)
-            }
-            millis=millis.coerceAtMost(dayMillis)
+        for((_,millisRaw) in byDate){
+            val millis=minOf(millisRaw,dayMillis)
             total+=((weeklySalaryCents*millis+weekMillis/2)/weekMillis)
         }
-        // Días con goce de sueldo aprobados: un día completo cada uno.
+        // Días con goce de sueldo aprobados: un día completo cada uno,
+        // salvo que ese día ya tenga tiempo trabajado acreditado.
         val fullDay=((weeklySalaryCents*dayMillis+weekMillis/2)/weekMillis)
         for(d in paidTimeOffDates){
             if(d<first||d>today)continue
@@ -590,8 +677,15 @@ object EmployeePayroll {
     }
     /**
      * Neto al pagar de una semana (igual que createOrGetPayroll de
-     * SeneAdmin): devengado menos descuentos, en orden faltas →
-     * cierre anticipado → préstamo → consumo. El devengado es el
+     * SeneAdmin): devengado menos préstamos y consumos aprobados,
+     * dentro del 50% del devengado (préstamo → consumo). Falta,
+     * retardo y salida anticipada NO se restan otra vez ni ocupan
+     * el tope: ya redujeron el devengado (decisión del dueño
+     * 2026-12-27; ejemplo $2,500/6 días: 1 falta neto $2,083.35,
+     * retardo 30 min $2,473.98, salida 1 h antes $2,447.93).
+     * absenceCents y earlyExitCents del desglose van en $0 siempre;
+     * absenceCount y earlyExitMinutes quedan como información.
+     * El devengado es el
      * tiempo realmente trabajado ([earnedSoFarCents], igual que
      * SeneAdmin): un día sin registro vale $0, un día corto vale
      * menos, el turno abierto vale los minutos que lleva hasta
@@ -599,15 +693,11 @@ object EmployeePayroll {
      * por días transcurridos (accruedGrossCents) se quitó 2026-12-01:
      * contaba los días laborales como días completos aunque no
      * hubiera registro, sumaba horas extra por encima de la jornada
-     * y el turno abierto valía $0. El total de descuentos nunca
-     * pasa del 50% del devengado. Lo que no cupo de préstamo o
-     * consumo NO se descuenta y NO pasa a la siguiente semana
-     * (dueño 2026-12-01): al pagar el sábado el ciclo queda
-     * cerrado y el siguiente empieza en cero. El arrastre
-     * (carry-over F-14) se quitó 2026-12-01: lo que no cupo de
-     * faltas o cierre anticipado tampoco se arrastra, esos días
-     * ya pasaron, y lo que no cupo de préstamo o consumo queda
-     * fuera de la nómina, sin deuda pendiente.
+     * y el turno abierto valía $0. El total de préstamos y consumos
+     * descontados nunca pasa del 50% del devengado. Lo que no cupo
+     * NO se descuenta y NO pasa a la siguiente semana (dueño
+     * 2026-12-01): queda fuera, visible en pantalla como "lo que no
+     * cupo en el tope", sin deuda pendiente.
      * Las faltas se cuentan desde lo más tarde entre la creación del
      * perfil y su primer inicio de turno (decisión del dueño
      * 2026-12-02, igual que SeneAdmin): los días anteriores al primer
@@ -641,7 +731,9 @@ object EmployeePayroll {
     fun payrollNetCents(weeklySalaryCents:Long,workDays:Int,dailyHours:Int,workDaysOfWeek:Set<Int>,employeeId:String,createdAtMillis:Long?,attendance:List<Attendance>,entries:List<Entry>,weekStartMillis:Long,weekEndMillis:Long,nowMillis:Long,timeOffDates:Set<String> = emptySet(),paidTimeOffDates:Set<String> = emptySet()):NetBreakdown{
         val gross=earnedSoFarCents(weeklySalaryCents,workDays,dailyHours,employeeId,attendance,weekStartMillis,nowMillis,paidTimeOffDates,workDaysOfWeek)
         val weekStart=dateKey(weekStartMillis);val weekEnd=dateKey(weekEndMillis)
-        val attended=attendance.filter{it.employeeId==employeeId&&it.startedAt>0L}.map{it.date}.toSet()
+        // Asistencia por día calendario acreditado: la madrugada del
+        // día siguiente cuenta en ese día (no es falta).
+        val attended=attendedDates(dailyHours,employeeId,attendance,nowMillis)
         val firstShift=attendance.filter{it.employeeId==employeeId&&it.startedAt>0L}.minOfOrNull{it.startedAt}?:0L
         // G8 (auditoría 2026-12-07): si la semana ya cerró (nowMillis
         // llegó al final del día de pago), ese día también puede ser
@@ -650,10 +742,7 @@ object EmployeePayroll {
         // terminado (SeneAdmin: hasta ayer).
         val weekClosed=nowMillis>=weekEndMillis+86399999L
         val absenceCount=countAbsences(weekStartMillis,createdAtMillis?:0L,nowMillis,workDaysOfWeek,attended,timeOffDates,firstShift,includeToday=weekClosed)
-        val absenceRaw=absenceDeductionCents(weeklySalaryCents,workDays,absenceCount)
-        val earlyDays=earlyExitByDay(weeklySalaryCents,workDays,dailyHours,employeeId,attendance,weekStart,weekEnd,nowMillis)
-        val earlyRaw=earlyDays.sumOf{it.deductionCents}
-        val earlyMinutes=earlyDays.sumOf{it.missingMinutes}
+        val earlyMinutes=earlyExitMinutes(weeklySalaryCents,workDays,dailyHours,employeeId,attendance,weekStart,weekEnd,nowMillis)
         // Sin arrastre (dueño 2026-12-01): un resto "carry-*" guardado
         // antes de quitar el arrastre nunca se cuenta: esos movimientos
         // los creaba settlePayroll con el id "carry-<empleado>-<fecha>-
@@ -667,13 +756,13 @@ object EmployeePayroll {
         val pendingLoan=weekEntries.filter{it.type==TYPE_LOAN&&it.status==STATUS_PENDING}.sumOf{it.amountCents}
         val consumptionRaw=weekEntries.filter{it.type==TYPE_CONSUMPTION&&it.status==STATUS_APPROVED}.sumOf{it.amountCents}
         val pendingConsumption=weekEntries.filter{it.type==TYPE_CONSUMPTION&&it.status==STATUS_PENDING}.sumOf{it.amountCents}
+        // Solo préstamos y consumos ocupan el tope del 50%: falta y
+        // salida anticipada ya redujeron el bruto (decisión 1).
         var room=gross/2L
-        val absence=absenceRaw.coerceAtMost(room);room-=absence
-        val early=earlyRaw.coerceAtMost(room);room-=early
         val loan=loanRaw.coerceAtMost(room);room-=loan
         val consumption=consumptionRaw.coerceAtMost(room)
-        val net=(gross-absence-early-loan-consumption).coerceAtLeast(0L)
-        return NetBreakdown(gross,absence,early,loan,consumption,net,absenceCount,earlyMinutes,loanRaw,consumptionRaw,pendingLoan,pendingConsumption)
+        val net=(gross-loan-consumption).coerceAtLeast(0L)
+        return NetBreakdown(gross,0L,0L,loan,consumption,net,absenceCount,earlyMinutes,loanRaw,consumptionRaw,pendingLoan,pendingConsumption)
     }
     /** Neto al pagar de la semana en curso, con su desglose. */
     fun payrollNet(c:Context,employeeId:String,ts:Long=System.currentTimeMillis()):NetBreakdown?{
@@ -686,61 +775,51 @@ object EmployeePayroll {
             configAt(c,employeeId,weekEnd+86399999L)?:current else current
         return payrollNetCents(cfg.weeklySalaryCents,cfg.workDays,cfg.dailyHours,cfg.workDaysOfWeek,employeeId,effectiveCreatedAt(c,cfg),attendance(c),entries(c,employeeId),weekStart,weekEnd,ts,WorkerTimeOff.diasCubiertos(c,employeeId),paidTimeOffDates(c,employeeId))
     }
-    /** Disponible para préstamos y consumos: 50% de lo devengado menos lo ya tomado en el periodo. */
-    fun availableCents(earnedCents:Long,committedCents:Long):Long=(earnedCents/2-committedCents).coerceAtLeast(0L)
     /**
-     * A5 (auditoría 2026-12-27): el disponible resta PRIMERO las faltas
-     * y salidas anticipadas ya conocidas, en el mismo orden y con el
-     * mismo tope que el neto (faltas → cierre anticipado → préstamo →
-     * consumo, todo dentro del 50% de lo devengado). Sin esto se podía
-     * pedir contra un espacio que las faltas ya ocupaban y el efectivo
-     * salía sin caber después en la nómina. Pura.
+     * Disponible para préstamos y consumos: 50% de lo devengado menos
+     * lo ya comprometido (pendiente + aprobado) del periodo. Falta,
+     * retardo y salida anticipada NO restan aquí otra vez: ya
+     * redujeron lo devengado (decisión del dueño 2026-12-27). Pura.
      */
-    fun availableCents(earnedCents:Long,committedCents:Long,absenceCents:Long,earlyExitCents:Long):Long{
-        var room=earnedCents.coerceAtLeast(0L)/2L
-        room-=absenceCents.coerceIn(0L,room)
-        room-=earlyExitCents.coerceIn(0L,room)
-        return (room-committedCents.coerceAtLeast(0L)).coerceAtLeast(0L)
-    }
+    fun availableCents(earnedCents:Long,committedCents:Long):Long=
+        (earnedCents.coerceAtLeast(0L)/2-committedCents.coerceAtLeast(0L)).coerceAtLeast(0L)
+    /**
+     * ¿Cabe autorizar esta solicitud en el tope del 50% de su semana?
+     * (decisión del dueño 2026-12-27, punto 7: al autorizar no se
+     * entrega efectivo si excede el tope actual). Pura.
+     * [grossCents] es el bruto devengado de la semana donde se va a
+     * descontar, [approvedRawCents] lo ya aprobado (préstamo+consumo)
+     * en esa semana sin contar esta solicitud, y [amountCents] lo que
+     * se quiere autorizar. Cabe si aprobado + monto <= 50% del bruto.
+     */
+    fun authorizationFitsCap(grossCents:Long,approvedRawCents:Long,amountCents:Long):Boolean=
+        amountCents>0L&&approvedRawCents.coerceAtLeast(0L)+amountCents<=grossCents.coerceAtLeast(0L)/2
     fun capacity(c:Context,employeeId:String,ts:Long=System.currentTimeMillis()):Capacity{
         val cfg=config(c,employeeId)?:return Capacity(0,0,0,0)
-        val absent=absences(c,employeeId,ts)
-        // Descuento por falta redondeado por día (igual que en el neto).
-        val deduction=absenceDeductionCents(cfg.weeklySalaryCents,cfg.workDays,absent);val early=earlyExitDeductionCents(c,employeeId,ts).coerceAtMost((cfg.weeklySalaryCents-deduction).coerceAtLeast(0));val adjusted=(cfg.weeklySalaryCents-deduction-early).coerceAtLeast(0)
         // Tope por tiempo trabajado: el límite es el 50% de lo devengado
         // hasta ahora, no del sueldo semanal completo. Si aún no ha
         // generado nada, el límite es 0 y no se puede pedir nada.
-        // NOTA: un préstamo aprobado aquí SÍ puede quedar recortado
-        // después en el neto: el tope del 50% es sobre el TOTAL de
-        // descuentos y las faltas van primero, así que faltas que
-        // vengan luego pueden comerse el espacio del préstamo. Lo
-        // que no quepa ya no se descuenta ni pasa a la siguiente
-        // semana (dueño 2026-12-01): queda fuera de la nómina,
-        // sin deuda pendiente. El orden de descuentos de la nómina
-        // (faltas, cierre anticipado, préstamo, consumo) no cambia.
-        // Inicio de semana (domingo), igual que el neto y que
-        // SeneAdmin: el turno del sábado anterior pertenece al ciclo
-        // ya pagado y no infla el tope del 50%.
+        // Falta/retardo/salida ya redujeron lo devengado: no ocupan
+        // el tope otra vez (decisión 2026-12-27). Lo ya entregado que
+        // después no quepa (porque el bruto final bajó) queda fuera
+        // sin cobrarse después, visible como "lo que no cupo".
+        // Inicio de semana (domingo), igual que el neto: la madrugada
+        // del domingo de un turno del sábado entra en este ciclo.
         val weekStartMillis=payrollWeekStartMillis(ts,cfg.payDay)
         val earned=earnedSoFarCents(cfg.weeklySalaryCents,cfg.workDays,cfg.dailyHours,employeeId,attendance(c),weekStartMillis,ts,paidTimeOffDates(c,employeeId),cfg.workDaysOfWeek)
         val limit=earned/2
         // Lo comprometido es de ESTA semana (domingo a sábado, igual
         // que el neto): lo pedido el sábado anterior ya es del ciclo
-        // pagado y no reserva tope en este ciclo.
-        // Las solicitudes PENDIENTES también ocupan lugar (reservado):
-        // mientras el patrón no decide, ese dinero no se puede volver
-        // a pedir. Un RECHAZADO libera su lugar. Vale igual para
-        // préstamos y consumos (dueño 2026-12-02 11:09 CST).
+        // pagado y no reserva tope en este ciclo. Las solicitudes
+        // PENDIENTES también ocupan lugar (reservado); un RECHAZADO
+        // libera su lugar. Restos "carry-*" no cuentan, igual que en
+        // el neto.
         val weekStartKey=dateKey(weekStartMillis);val weekEndKey=dateKey(payrollWeekEndMillis(ts,cfg.payDay))
-        val committed=entries(c,employeeId).filter{!it.settled&&it.status!=STATUS_REJECTED&&(it.type==TYPE_LOAN||it.type==TYPE_CONSUMPTION)&&dateKey(it.timestamp)>=weekStartKey&&dateKey(it.timestamp)<=weekEndKey}.sumOf{it.amountCents}
-        // A5: faltas y salidas anticipadas YA conocidas ocupan primero
-        // el espacio del 50%, igual que en el neto (mismo desglose).
-        // Solo faltas futuras podrían recortar después un préstamo ya
-        // aprobado; lo que no quepa queda fuera, sin arrastre (dueño).
-        val net=payrollNet(c,employeeId,ts)
-        val available=if(net!=null)availableCents(earned,committed,net.absenceCents,net.earlyExitCents)
-                      else availableCents(earned,committed,deduction,early)
-        return Capacity(adjusted,limit,committed,available,earned)
+        val committed=entries(c,employeeId).filter{!it.settled&&!it.id.startsWith("carry-")&&it.status!=STATUS_REJECTED&&(it.type==TYPE_LOAN||it.type==TYPE_CONSUMPTION)&&dateKey(it.timestamp)>=weekStartKey&&dateKey(it.timestamp)<=weekEndKey}.sumOf{it.amountCents}
+        val available=availableCents(earned,committed)
+        // adjustedSalaryCents queda como lo devengado (ya sin el
+        // doble descuento de faltas/salidas).
+        return Capacity(earned,limit,committed,available,earned)
     }
     fun capacity(c:Context,absences:Int, timestamp:Long=System.currentTimeMillis()):Capacity{
         val id=activeId(c);if(id.isNotBlank())return capacity(c,id,timestamp)
@@ -902,6 +981,88 @@ object EmployeePayroll {
         arr.put(periodKey);all.put(employeeId,arr)
         return prefs(c).edit().putString(PAID_PAYROLL_PERIODS,all.toString()).commit()
     }
+    // Neto con el que se pagó cada semana (para conciliar un NP
+    // repetido: tras liquidar, el neto recalculado ya no descuenta
+    // los préstamos liquidados y no sirve para comparar).
+    private const val PAID_PAYROLL_NETS="paid_payroll_nets"
+    fun paidPayrollNet(c:Context,employeeId:String,periodKey:String):Long?{
+        val raw=prefs(c).getString(PAID_PAYROLL_NETS,"{}")?:"{}"
+        return try{val mine=JSONObject(raw).optJSONObject(employeeId)?:return null
+            if(mine.has(periodKey))mine.optLong(periodKey) else null}catch(_:Exception){null}
+    }
+    @Synchronized fun recordPaidPayrollNet(c:Context,employeeId:String,periodKey:String,netCents:Long):Boolean{
+        if(employeeId.isBlank()||periodKey.isBlank())return false
+        val raw=prefs(c).getString(PAID_PAYROLL_NETS,"{}")?:"{}"
+        val all=try{JSONObject(raw)}catch(_:Exception){JSONObject()}
+        val mine=all.optJSONObject(employeeId)?:JSONObject()
+        mine.put(periodKey,netCents);all.put(employeeId,mine)
+        return prefs(c).edit().putString(PAID_PAYROLL_NETS,all.toString()).commit()
+    }
+    // ---- NP conciliado y discrepancias visibles (2026-12-27) ----
+    // Si el NP de SeneAdmin trae un NET distinto al neto calculado
+    // aquí, la semana NO se marca pagada en silencio: queda anotada
+    // la discrepancia (visible en MI NÓMINA y en CONSULTAR NÓMINA)
+    // y los préstamos no se liquidan hasta conciliar.
+    private const val PAYROLL_DISCREPANCIES="payroll_discrepancies"
+    /** Discrepancias NP guardadas de un trabajador: periodo -> texto. */
+    fun payrollDiscrepancies(c:Context,employeeId:String):Map<String,String>{
+        val raw=prefs(c).getString(PAYROLL_DISCREPANCIES,"{}")?:"{}"
+        return try{val all=JSONObject(raw);val mine=all.optJSONObject(employeeId)?:return emptyMap()
+            buildMap{val keys=mine.keys();while(keys.hasNext()){val k=keys.next();put(k,mine.optString(k))}}}catch(_:Exception){emptyMap()}
+    }
+    @Synchronized fun recordPayrollDiscrepancy(c:Context,employeeId:String,periodKey:String,adminNetCents:Long?,localNetCents:Long?):Boolean{
+        if(employeeId.isBlank()||periodKey.isBlank())return false
+        val raw=prefs(c).getString(PAYROLL_DISCREPANCIES,"{}")?:"{}"
+        val all=try{JSONObject(raw)}catch(_:Exception){JSONObject()}
+        val mine=all.optJSONObject(employeeId)?:JSONObject()
+        val adminText=adminNetCents?.let{money(it)}?:"sin monto"
+        val localText=localNetCents?.let{money(it)}?:"sin cálculo local"
+        mine.put(periodKey,"SeneAdmin pagó $adminText y aquí el neto es $localText. No se marcó pagada ni se liquidaron préstamos hasta conciliar.")
+        all.put(employeeId,mine)
+        return prefs(c).edit().putString(PAYROLL_DISCREPANCIES,all.toString()).commit()
+    }
+    @Synchronized fun clearPayrollDiscrepancy(c:Context,employeeId:String,periodKey:String):Boolean{
+        val raw=prefs(c).getString(PAYROLL_DISCREPANCIES,"{}")?:"{}"
+        val all=try{JSONObject(raw)}catch(_:Exception){return true}
+        val mine=all.optJSONObject(employeeId)?:return true
+        if(!mine.has(periodKey))return true
+        mine.remove(periodKey);all.put(employeeId,mine)
+        return prefs(c).edit().putString(PAYROLL_DISCREPANCIES,all.toString()).commit()
+    }
+    /** Qué hacer con un NP que baja de SeneAdmin. Pura. */
+    enum class PayrollPaymentDecision { ACCEPT, ALREADY_PAID, MISMATCH, FUTURE_PERIOD, NO_AMOUNT }
+    fun payrollPaymentDecision(periodKey:String,todayKey:String,adminNetCents:Long?,localNetCents:Long?,alreadyPaid:Boolean):PayrollPaymentDecision{
+        // Fecha futura inválida: se rechaza, no se marca pagada una
+        // semana que todavía no termina.
+        if(periodKey>todayKey)return PayrollPaymentDecision.FUTURE_PERIOD
+        if(adminNetCents==null||localNetCents==null)return PayrollPaymentDecision.NO_AMOUNT
+        if(adminNetCents!=localNetCents)return PayrollPaymentDecision.MISMATCH
+        return if(alreadyPaid)PayrollPaymentDecision.ALREADY_PAID else PayrollPaymentDecision.ACCEPT
+    }
+    // ---- Versión del perfil TR (2026-12-27) ----
+    // Cada TR lleva VER (milisegundos del cambio de perfil). Se
+    // acepta solo VER mayor o igual a la guardada; un TR viejo sin
+    // VER no pisa un perfil que ya tiene versión. Los permisos y
+    // vacaciones (VAC/PER/VAG/PEG/QPER/QVAC) se aplican siempre,
+    // también los de días pasados, aunque el perfil venga viejo.
+    private const val PROFILE_VERSIONS="profile_versions"
+    /** Versión guardada del perfil y huella de sus datos emitidos. */
+    fun profileVersion(c:Context,employeeId:String):Pair<Long,String>?{
+        val raw=prefs(c).getString(PROFILE_VERSIONS,"{}")?:"{}"
+        return try{val o=JSONObject(raw).optJSONObject(employeeId)?:return null
+            val v=o.optLong("ver",0L);if(v>0L)v to o.optString("fp") else null}catch(_:Exception){null}
+    }
+    @Synchronized fun storeProfileVersion(c:Context,employeeId:String,version:Long,fingerprint:String):Boolean{
+        if(employeeId.isBlank()||version<=0L)return false
+        val raw=prefs(c).getString(PROFILE_VERSIONS,"{}")?:"{}"
+        val all=try{JSONObject(raw)}catch(_:Exception){JSONObject()}
+        all.put(employeeId,JSONObject().put("ver",version).put("fp",fingerprint))
+        return prefs(c).edit().putString(PROFILE_VERSIONS,all.toString()).commit()
+    }
+    /** ¿Se acepta la parte de perfil de un TR con esta versión? Pura. */
+    fun shouldAcceptProfileVersion(incomingVersion:Long?,storedVersion:Long?):Boolean=
+        if(incomingVersion==null)storedVersion==null
+        else storedVersion==null||incomingVersion>=storedVersion
     // ---- Decisión aprobada en SeneAdmin y pendiente de aplicar en
     // VENTAS (M22) ----
     // Cuando SeneAdmin ya autorizó un préstamo pero VENTAS todavía
@@ -1005,6 +1166,12 @@ object EmployeePayroll {
     @Synchronized fun settlePayroll(c:Context,employeeId:String,ts:Long=System.currentTimeMillis()):NetBreakdown?{
         val cfg=config(c,employeeId)?:return null
         val weekEnd=payrollWeekEndMillis(ts,cfg.payDay);val weekStart=payrollWeekStartMillis(ts,cfg.payDay)
+        // Bloqueo de doble pago y de semana no cerrada (2026-12-27):
+        // si esa semana ya está anotada como pagada (aquí o por NP de
+        // SeneAdmin) no se vuelve a liquidar ni a emitir NP; y la
+        // semana en curso no se paga antes de que cierre el sábado.
+        if(payrollWeekEndKey(ts,cfg.payDay) in paidPayrollPeriods(c,employeeId))return null
+        if(System.currentTimeMillis()<weekEnd+86400000L)return null
         val breakdown=payrollNet(c,employeeId,ts)?:return null
         // Sin arrastre: no se crea ningún resto para la siguiente
         // semana. Se borran los restos "carry-*" guardados antes
@@ -1016,8 +1183,11 @@ object EmployeePayroll {
         if(!saveEntries(c,updated))return null
         // Se anota el periodo como pagado (dueño 2026-12-06): solo así
         // la semana deja de aparecer como pendiente de pago. El periodo
-        // es el sábado que cierra la semana.
-        markPayrollPaid(c,employeeId,payrollWeekEndKey(ts,cfg.payDay))
+        // es el sábado que cierra la semana. Si anotarlo falla, no se
+        // da por pagada ni se emite el NP.
+        if(!markPayrollPaid(c,employeeId,payrollWeekEndKey(ts,cfg.payDay)))return null
+        recordPaidPayrollNet(c,employeeId,payrollWeekEndKey(ts,cfg.payDay),breakdown.netCents)
+        clearPayrollDiscrepancy(c,employeeId,payrollWeekEndKey(ts,cfg.payDay))
         return breakdown
     }
     fun entriesForCurrentPeriod(c:Context,employeeId:String=activeId(c),ts:Long=System.currentTimeMillis()):List<Entry>{

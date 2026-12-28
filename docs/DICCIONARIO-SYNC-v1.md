@@ -125,7 +125,7 @@ N=3
 | `AB` | Abono de préstamo | `D`, `EMP`, `IMP` | *(sin emisor: no existe abono en VENTAS)* |
 | `CO` | Consumo de trabajador | `D`, `EMP`, `P`, `Q`, `IMP` | Solicitud de consumo |
 | `NP` | Pago de nómina | `EMP`, `PER`, `NET` | Confirmar pago y cerrar periodo |
-| `TR` * | Trabajador registrado/actualizado | `EMP`, `NOM`, `TEL`, `SUE`, `DIA`, `HOR`, `DLAB`, `FCH`, `PUE`, `ACT?` | Registrar / editar trabajador |
+| `TR` * | Trabajador registrado/actualizado | `EMP`, `NOM`, `TEL`, `SUE`, `DIA`, `HOR`, `DLAB`, `FCH`, `PUE`, `VER?`, `ACT?` | Registrar / editar trabajador |
 | `BT` | Baja de trabajador | `EMP` | Camino inverso (SeneAdmin → VENTAS) |
 
 \* `SI` y `MC` **no estaban en los ejemplos del dueño**: se agregan en
@@ -491,9 +491,15 @@ El empleado consumió `Q` unidades del producto `P` por `IMP`.
 [EC] ID=E1732958400000-014|T=NP|TS=1732958400000|EMP=15|PER=2026-11-01|NET=4200.00
 ```
 
-- `PER`: periodo pagado (clave de periodo de nómina).
+- `PER`: periodo pagado (clave de periodo de nómina, el día de
+  cierre del ciclo). Un `PER` futuro se rechaza.
 - `NET`: neto pagado. Los préstamos y consumos del periodo quedan
-  liquidados con este pago (no se vuelven a descontar).
+  liquidados con este pago (no se vuelven a descontar). Al bajar a
+  VENTAS, `NET` se concilia contra el neto calculado en VENTAS para
+  esa semana: si difiere (o no viene), la semana NO se marca pagada
+  en silencio ni se liquidan préstamos; queda discrepancia visible
+  y el `NP` se reintenta hasta conciliar (2026-12-27). Una semana
+  ya pagada no se vuelve a liquidar.
 
 ### TR — Trabajador registrado/actualizado
 
@@ -523,6 +529,15 @@ El empleado consumió `Q` unidades del producto `P` por `IMP`.
   igual que SeneAdmin); los días anteriores a ese inicio son días sin
   registro, no faltas.
 - `PUE`: puesto (opcional). Se omite si está vacío.
+- `VER`: versión del perfil, milisegundos del último cambio de los
+  datos del perfil (2026-12-27, campo nuevo sin cambio de servidor;
+  al leer también se aceptan los alias `VTR`/`REV`). La parte de
+  perfil del `TR` solo se acepta con `VER` mayor o igual a la
+  guardada; un `TR` viejo sin `VER` no pisa un perfil ya
+  versionado. Reemitir el mismo perfil lleva la misma `VER`.
+  Los permisos/vacaciones (`VAC`/`PER`/`VAG`/`PEG`, `QPER`/`QVAC`)
+  se aplican siempre, también los de días pasados con su goce,
+  aunque la parte de perfil venga vieja.
 - `ACT`: activo o dado de baja, solo lo manda SeneAdmin a VENTAS
   (opcional). `1` = activo, `0` = dado de baja. Con `ACT=0` VENTAS
   guarda el trabajador como desactivado y bloquea su inicio de turno;

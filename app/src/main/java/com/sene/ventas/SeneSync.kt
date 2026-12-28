@@ -414,6 +414,14 @@ object SeneSyncCore {
      * - Todo se valida antes de aplicar nada; si algo no es válido, no
      *   se aplica nada y el evento va en ERROR (el servidor no lo vuelve
      *   a mandar). Reaplicar el mismo TR deja lo mismo (idempotente).
+     * - VER (nómina 2026-12-27): versión del perfil en milisegundos
+     *   del cambio. La parte de perfil (nombre, sueldo, horario, PIN,
+     *   ACT) solo se acepta con VER mayor o igual a la guardada; un
+     *   TR viejo sin VER no pisa un perfil ya versionado. Se aceptan
+     *   también los alias VTR/REV al leer; VENTAS emite VER. Los
+     *   permisos/vacaciones (VAC/PER/VAG/PEG y QPER/QVAC) se aplican
+     *   SIEMPRE, también los de días pasados con su goce, aunque la
+     *   parte de perfil venga vieja.
      */
     fun applyReverseProfile(c: Context, fields: Map<String, String>): ReverseApply {
         val app = c.applicationContext
@@ -421,6 +429,46 @@ object SeneSyncCore {
         if (emp.isBlank()) return ReverseApply(false, "sin EMP")
         val profile = WorkerProfiles.all(app).firstOrNull { it.id == emp }
             ?: return ReverseApply(false, "trabajador no existe en VENTAS")
+        // ---- Versión del perfil (VER) ----
+        val versionRaw = listOf("VER", "VTR", "REV")
+            .firstNotNullOfOrNull { fields[it]?.trim()?.takeIf { v -> v.isNotBlank() } }
+        val incomingVersion = versionRaw?.toLongOrNull()?.takeIf { it > 0L }
+        if (versionRaw != null && incomingVersion == null) {
+            return ReverseApply(false, "VER inválido")
+        }
+        val storedVersion = EmployeePayroll.profileVersion(app, emp)?.first
+        if (!EmployeePayroll.shouldAcceptProfileVersion(incomingVersion, storedVersion)) {
+            // TR viejo (o sin versión) contra un perfil ya versionado:
+            // no pisa sueldo/nombre/horario/PIN/ACT, pero los permisos
+            // y vacaciones que traiga SÍ se aplican, también pasados.
+            val qperOld = fields["QPER"]?.trim()?.takeIf { it.isNotBlank() }
+            val qvacOld = fields["QVAC"]?.trim()?.takeIf { it.isNotBlank() }
+            if (qperOld != null && !WorkerTimeOffCore.fechaValida(qperOld)) {
+                return ReverseApply(false, "QPER inválido")
+            }
+            if (qvacOld != null && !WorkerTimeOffCore.fechaValida(qvacOld)) {
+                return ReverseApply(false, "QVAC inválido")
+            }
+            val timeOffBeforeOld = WorkerTimeOff.forWorker(app, emp)
+            fun rollbackOld(): ReverseApply {
+                try { WorkerTimeOff.restoreForWorker(app, emp, timeOffBeforeOld) } catch (_: Exception) { }
+                return ReverseApply(false, "no se pudieron guardar los permisos del TR viejo", defer = true)
+            }
+            if (fields.containsKey("VAC") || fields.containsKey("PER")) {
+                if (!WorkerTimeOff.replaceForWorker(app, emp, WorkerTimeOffCore.desdeCamposTr(fields))) {
+                    return rollbackOld()
+                }
+            }
+            if (qperOld != null &&
+                !WorkerTimeOff.removeDay(app, emp, WorkerTimeOffCore.Tipo.PERMISO, qperOld)) {
+                return rollbackOld()
+            }
+            if (qvacOld != null &&
+                !WorkerTimeOff.removeDay(app, emp, WorkerTimeOffCore.Tipo.VACACIONES, qvacOld)) {
+                return rollbackOld()
+            }
+            return ReverseApply(true, "TR viejo sin versión vigente: perfil conservado, permisos aplicados")
+        }
         // ---- Validar todo antes de aplicar nada ----
         val sue = fields["SUE"]?.let { parseMoneyCentsStrict(it) }
         if (fields.containsKey("SUE") && sue == null) return ReverseApply(false, "SUE inválido")
@@ -555,8 +603,34 @@ object SeneSyncCore {
             !WorkerTimeOff.removeDay(app, emp, WorkerTimeOffCore.Tipo.VACACIONES, qvac)) {
             return rollback()
         }
+        // Guardar la versión aceptada con la huella de los datos ya
+        // aplicados, para que un TR viejo posterior no los pise y la
+        // reemisión de VENTAS lleve esta misma versión (no una nueva
+        // con datos viejos). Si no se puede guardar, queda en espera
+        // y el reintento reaplica lo mismo (idempotente).
+        if (incomingVersion != null) {
+            val freshProfile = WorkerProfiles.all(app).firstOrNull { it.id == emp }
+            val freshCfg = EmployeePayroll.config(app, emp)
+            val fingerprint = if (freshProfile != null && freshCfg != null) {
+                val created = EmployeePayroll.effectiveCreatedAt(app, freshCfg)
+                    ?: freshCfg.createdAt.takeIf { it > 0L } ?: incomingVersion
+                profileFingerprint(workerProfileFields(
+                    freshProfile.id, freshProfile.name, freshProfile.phone,
+                    freshCfg.weeklySalaryCents, freshCfg.payDay, freshCfg.dailyHours,
+                    freshCfg.workDaysOfWeek, created, freshProfile.role))
+            } else ""
+            if (!EmployeePayroll.storeProfileVersion(app, emp, incomingVersion, fingerprint)) {
+                return ReverseApply(false, "no se pudo guardar la versión del perfil", defer = true)
+            }
+        }
         return ReverseApply(true)
     }
+
+    /** Huella de los datos de perfil que emite VENTAS (sin VER). Pura. */
+    fun profileFingerprint(fields: List<Pair<String, String>>): String =
+        fields.filter { it.first != "VER" }
+            .joinToString("|") { it.first + "=" + it.second }
+            .hashCode().toString(16)
 
     /**
      * M23: corrección de turno que baja de SeneAdmin (AE con COR=1,
@@ -614,32 +688,35 @@ object SeneSyncCore {
     }
 
     /**
-     * Aplica un pago de nómina (NP) que llegó de SeneAdmin (M14): el
-     * dueño pagó esa semana en SeneAdmin y VENTAS debe dejar de
-     * mostrarla como "NÓMINA PENDIENTE DE PAGO" y no permitir
-     * confirmarla otra vez. El NP trae el mismo formato que emite
-     * VENTAS al pagar (EMP, PER=periodo, NET=neto): se anota el
-     * periodo en la lista de periodos pagados con
-     * EmployeePayroll.markPayrollPaid (idempotente: si ya estaba
-     * anotado, queda igual y se confirma). EMP y PER son
-     * obligatorios y PER debe ser una fecha yyyy-MM-dd; si el
-     * trabajador no existe en VENTAS o el periodo no es válido, no
-     * se aplica nada y queda en espera (no ERROR: el servidor lo
-     * vuelve a mandar solo).
+     * Aplica un pago de nómina (NP) que llegó de SeneAdmin: el dueño
+     * pagó esa semana en SeneAdmin y VENTAS debe dejar de mostrarla
+     * como "NÓMINA PENDIENTE DE PAGO" y no permitir confirmarla otra
+     * vez. El NP trae EMP, PER=periodo y NET=neto pagado.
+     *
+     * Conciliación (nómina 2026-12-27, decisión del dueño 5):
+     * - PER futuro (semana que no termina) se rechaza.
+     * - NET se concilia contra el neto calculado aquí para esa
+     *   semana. Si difiere, NO se marca pagada en silencio ni se
+     *   liquidan préstamos: queda discrepancia visible y el NP
+     *   queda en espera (defer) para reintentarse cuando los datos
+     *   concilien. Sin NET tampoco se marca pagada.
+     * - Si ya estaba pagada aquí y el NET coincide, es idempotente.
+     *   Si ya estaba pagada y el NET difiere, se anota la
+     *   discrepancia visible y se confirma (ya no hay nada que
+     *   liquidar otra vez; el doble pago externo no se deshace aquí).
      */
     fun applyPayrollPayment(c: Context, fields: Map<String, String>): ReverseApply {
         val app = c.applicationContext
         val emp = fields["EMP"]?.trim().orEmpty()
         if (emp.isBlank()) return ReverseApply(false, "NP sin EMP")
         val period = fields["PER"]?.trim().orEmpty()
-        // M10 (auditoría 2026-12-27): fecha real y día de cierre del
-        // ciclo (el día de pago configurado; sábado por regla del
-        // dueño si no hay configuración). Cualquier otra fecha no se
-        // acepta como pago de una semana.
+        // Fecha real y día de cierre del ciclo (el día de pago
+        // configurado; sábado por regla del dueño si no hay
+        // configuración). Cualquier otra fecha no es pago de semana.
         if (!WorkerTimeOffCore.fechaValida(period)) return ReverseApply(false, "NP sin periodo válido")
         val cfg = EmployeePayroll.config(app, emp)
         val known = WorkerProfiles.all(app).any { it.id == emp } || cfg != null
-        if (!known) return ReverseApply(false, "trabajador no existe en VENTAS")
+        if (!known) return ReverseApply(false, "trabajador no existe en VENTAS", defer = true)
         val periodMillis = try {
             java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(period)?.time ?: 0L
         } catch (_: Exception) { 0L }
@@ -648,14 +725,58 @@ object SeneSyncCore {
         if (periodDow != (cfg?.payDay ?: java.util.Calendar.SATURDAY)) {
             return ReverseApply(false, "NP con periodo que no es el día de cierre")
         }
-        // Primero liquidar préstamos/consumos aprobados de esa semana
-        // y después anotar el pago: si algo falla, el NP vuelve a bajar
-        // y reintentar deja lo mismo (idempotente).
-        if (!EmployeePayroll.markSettledForWeek(app, emp, period)) {
-            return ReverseApply(false, "no se pudieron liquidar los préstamos de la semana")
+        val netRaw = fields["NET"]?.trim()?.takeIf { it.isNotBlank() }
+        val adminNet = netRaw?.let { parseMoneyCentsStrict(it) }
+        if (netRaw != null && adminNet == null) return ReverseApply(false, "NP con NET inválido")
+        val todayKey = WorkerTimeOffCore.hoyString(System.currentTimeMillis())
+        val alreadyPaid = period in EmployeePayroll.paidPayrollPeriods(app, emp)
+        // Neto local de esa semana completa (sábado 23:59:59.999).
+        // Si ya estaba pagada, se concilia contra el neto guardado
+        // al pagar (el recalculado ya no descuenta lo liquidado);
+        // sin neto guardado (pagada antes de esta versión) el NP
+        // repetido se confirma idempotente sin inventar diferencia.
+        val storedPaidNet = if (alreadyPaid) EmployeePayroll.paidPayrollNet(app, emp, period) else null
+        val localNet = when {
+            storedPaidNet != null -> storedPaidNet
+            alreadyPaid -> adminNet
+            else -> cfg?.let {
+                EmployeePayroll.payrollNet(app, emp, periodMillis + 86399999L)?.netCents
+            }
         }
-        return if (EmployeePayroll.markPayrollPaid(app, emp, period)) ReverseApply(true)
-        else ReverseApply(false, "no se pudo anotar el pago de nómina")
+        return when (EmployeePayroll.payrollPaymentDecision(period, todayKey, adminNet, localNet, alreadyPaid)) {
+            EmployeePayroll.PayrollPaymentDecision.FUTURE_PERIOD ->
+                ReverseApply(false, "NP con periodo futuro: esa semana todavía no termina")
+            EmployeePayroll.PayrollPaymentDecision.NO_AMOUNT -> {
+                EmployeePayroll.recordPayrollDiscrepancy(app, emp, period, adminNet, localNet)
+                ReverseApply(false, "NP sin monto conciliable: no se marcó pagada", defer = true)
+            }
+            EmployeePayroll.PayrollPaymentDecision.MISMATCH -> {
+                EmployeePayroll.recordPayrollDiscrepancy(app, emp, period, adminNet, localNet)
+                if (alreadyPaid) {
+                    ReverseApply(true, "esa semana ya estaba pagada aquí con otro neto: discrepancia registrada")
+                } else {
+                    ReverseApply(false, "el NET de SeneAdmin no coincide con el neto local: no se marcó pagada ni se liquidaron préstamos", defer = true)
+                }
+            }
+            EmployeePayroll.PayrollPaymentDecision.ALREADY_PAID -> {
+                EmployeePayroll.clearPayrollDiscrepancy(app, emp, period)
+                ReverseApply(true, "esa semana ya estaba pagada")
+            }
+            EmployeePayroll.PayrollPaymentDecision.ACCEPT -> {
+                // Primero liquidar préstamos/consumos aprobados de esa
+                // semana y después anotar el pago: si algo falla, el
+                // NP vuelve a bajar y reintentar deja lo mismo.
+                if (!EmployeePayroll.markSettledForWeek(app, emp, period)) {
+                    ReverseApply(false, "no se pudieron liquidar los préstamos de la semana", defer = true)
+                } else if (EmployeePayroll.markPayrollPaid(app, emp, period)) {
+                    if (adminNet != null) EmployeePayroll.recordPaidPayrollNet(app, emp, period, adminNet)
+                    EmployeePayroll.clearPayrollDiscrepancy(app, emp, period)
+                    ReverseApply(true)
+                } else {
+                    ReverseApply(false, "no se pudo anotar el pago de nómina", defer = true)
+                }
+            }
+        }
     }
 
     // ---------- Camino inverso: decisión del patrón sobre un préstamo o un consumo ----------
@@ -914,12 +1035,57 @@ object SeneSyncCore {
     }
 
     /**
+     * ¿Cabe esta autorización en el tope del 50% actual de la semana
+     * donde se va a descontar? (decisión del dueño 2026-12-27: al
+     * autorizar no se entrega efectivo si excede el tope actual; el
+     * disponible ya no resta falta/salida otra vez). Si la solicitud
+     * se mueve al ciclo en curso manda el disponible de este ciclo;
+     * si es de esta semana, lo comprometido total (con su reserva)
+     * no puede pasar el 50% de lo devengado; si es de una semana
+     * pasada sin pagar, manda el bruto de esa semana contra lo ya
+     * aprobado y reservado en ella. Sin configuración no se puede
+     * comprobar: no cabe (queda en espera, no se entrega a ciegas).
+     */
+    private fun authorizationFitsNow(
+        app: Context, entry: EmployeePayroll.Entry, now: Long,
+        move: Pair<Long, String>?, alreadyApproved: Boolean
+    ): Boolean {
+        val cfg = EmployeePayroll.config(app, entry.employeeId) ?: return false
+        if (move != null) {
+            val cap = EmployeePayroll.capacity(app, entry.employeeId, now)
+            return entry.amountCents <= cap.availableCents
+        }
+        val weekStartKey = WorkerTimeOffCore.hoyString(
+            EmployeePayroll.payrollWeekStartMillis(now, cfg.payDay))
+        val weekEndKey = EmployeePayroll.payrollWeekEndKey(now, cfg.payDay)
+        val entryKey = WorkerTimeOffCore.hoyString(entry.timestamp)
+        if (entryKey in weekStartKey..weekEndKey) {
+            val cap = EmployeePayroll.capacity(app, entry.employeeId, now)
+            // Lo comprometido ya incluye esta solicitud (pendiente o
+            // aprobada) y las reservas de las demás.
+            return cap.committedCents <= cap.limitCents
+        }
+        val entryWeekEnd = EmployeePayroll.payrollWeekEndMillis(entry.timestamp, cfg.payDay)
+        val net = EmployeePayroll.payrollNet(app, entry.employeeId, entryWeekEnd + 86399999L)
+            ?: return false
+        val approvedRaw = net.loanRawCents + net.consumptionRawCents
+        val pendingOther = (net.pendingLoanCents + net.pendingConsumptionCents -
+            if (alreadyApproved) 0L else entry.amountCents).coerceAtLeast(0L)
+        return if (alreadyApproved) {
+            approvedRaw + pendingOther <= net.grossCents / 2
+        } else {
+            EmployeePayroll.authorizationFitsCap(
+                net.grossCents, approvedRaw + pendingOther, entry.amountCents)
+        }
+    }
+
+    /**
      * Lógica común de la decisión del patrón sobre una solicitud en
      * espera (préstamo o consumo). Solo el préstamo mueve efectivo:
      * en un consumo no hay revisión de caja ni movimiento
-     * LOAN_DISBURSEMENT. La decisión solo se difiere (defer) si la
-     * caja no alcanza (préstamo) o si, al moverse al ciclo actual,
-     * todavía no cabe en el tope de ese ciclo (M16).
+     * LOAN_DISBURSEMENT. La decisión se difiere (defer) si la caja
+     * no alcanza (préstamo) o si no cabe en el tope actual del 50%
+     * de la semana donde se va a descontar (2026-12-27).
      */
     private fun applyRequestDecision(c: Context, fields: Map<String, String>, expectedType: String): ReverseApply {
         val decision = parseDecision(fields)
@@ -958,6 +1124,14 @@ object SeneSyncCore {
                 // anotado, solo falta marcarlo entregado: no se revisa
                 // la caja (el dinero ya salió) ni se anota de nuevo.
                 val alreadyDelivered = hasLoanDeliveryMove(app, entry)
+                // Sin entregar todavía y sin movimiento de caja: si ya
+                // no cabe en el tope actual, no sale el efectivo.
+                if (!alreadyDelivered &&
+                    !authorizationFitsNow(app, entry, System.currentTimeMillis(), null, alreadyApproved = true)) {
+                    EmployeePayroll.markDecisionDeferred(app, decision.entryId,
+                        "El patrón ya autorizó esta solicitud, pero todavía no cabe en el límite de este periodo. Se aplica en cuanto haya límite disponible.")
+                    return ReverseApply(false, "no cabe en el tope actual", defer = true)
+                }
                 if (!alreadyDelivered) {
                     val cashCents = Store.moneyToCents(Store.cashBalance(app))
                     if (!EmployeePayroll.cashCovers(cashCents, entry.amountCents)) {
@@ -1029,19 +1203,17 @@ object SeneSyncCore {
         val now = System.currentTimeMillis()
         val cfg = EmployeePayroll.config(app, entry.employeeId)
         val move = cfg?.let { EmployeePayroll.authorizedLoanCycle(app, entry.employeeId, entry.timestamp, it.payDay, now) }
-        // M16 (auditoría 2026-12-27): si la solicitud se mueve al
-        // ciclo actual, ANTES de entregar se revisa el tope de ESTE
-        // ciclo (disponible ya con faltas/salidas y lo comprometido,
-        // A5). Si no cabe todavía, la decisión queda en espera y
-        // vuelve sola cuando el trabajador haya ganado más; el
-        // efectivo no sale contra un tope que no existe.
-        if (move != null && cfg != null) {
-            val cap = EmployeePayroll.capacity(app, entry.employeeId, now)
-            if (entry.amountCents > cap.availableCents) {
-                EmployeePayroll.markDecisionDeferred(app, decision.entryId,
-                    "El patrón ya autorizó esta solicitud, pero todavía no cabe en el límite de este periodo. Se aplica en cuanto haya límite disponible.")
-                return ReverseApply(false, "no cabe en el tope del ciclo actual", defer = true)
-            }
+        // Nómina 2026-12-27 (decisión 7): ANTES de entregar se revisa
+        // el tope ACTUAL de la semana donde se va a descontar (esta,
+        // la pasada sin pagar o el ciclo al que se mueve), con el
+        // disponible ya sin doble descuento de falta/salida. Si no
+        // cabe todavía, la decisión queda en espera y vuelve sola
+        // cuando el trabajador haya ganado más; el efectivo no sale
+        // contra un tope que no existe.
+        if (!authorizationFitsNow(app, entry, now, move, alreadyApproved = false)) {
+            EmployeePayroll.markDecisionDeferred(app, decision.entryId,
+                "El patrón ya autorizó esta solicitud, pero todavía no cabe en el límite de este periodo. Se aplica en cuanto haya límite disponible.")
+            return ReverseApply(false, "no cabe en el tope actual", defer = true)
         }
         // R=S: autorizar. Solo el préstamo revisa la caja: si no
         // alcanza, NO se marca nada y la decisión queda en espera
@@ -1086,10 +1258,11 @@ object SeneSyncCore {
 
     fun workerProfileFields(
         employeeId: String, name: String, phone: String, salaryCents: Long,
-        payDay: Int, dailyHours: Int, workDaysOfWeek: Set<Int>, createdAt: Long, role: String
+        payDay: Int, dailyHours: Int, workDaysOfWeek: Set<Int>, createdAt: Long, role: String,
+        version: Long? = null
     ): List<Pair<String, String>> {
         val days = workDaysOfWeek.sorted().joinToString(",") { it.toString() }
-        return listOf(
+        return listOfNotNull(
             "EMP" to employeeId,
             "NOM" to name,
             "TEL" to phone,
@@ -1098,7 +1271,10 @@ object SeneSyncCore {
             "HOR" to dailyHours.toString(),
             "DLAB" to days,
             "FCH" to createdAt.toString(),
-            "PUE" to role
+            "PUE" to role,
+            // VER: versión del perfil (milisegundos del cambio). Sin
+            // servidor nuevo: campo adicional del mismo TR.
+            version?.takeIf { it > 0L }?.let { "VER" to it.toString() }
         )
     }
 }
@@ -1123,6 +1299,11 @@ object SeneSync {
     // conflicto): se apartan de la cola para no reenviarlos y sus IDs
     // quedan guardados para mostrarlos en lastSyncText.
     private const val KEY_REJECTED_IDS = "rejected_ids"
+    // Nómina 2026-12-27: avisos de asistencia AE/AS que no se
+    // pudieron encolar, en orden de llegada, y claves ya encoladas
+    // (idempotencia del reintento: mismo trabajador+hora no duplica).
+    private const val KEY_ATTENDANCE_RETRIES = "attendance_notice_retries"
+    private const val KEY_ATTENDANCE_SENT = "attendance_notice_sent"
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -1213,6 +1394,9 @@ object SeneSync {
      * POST /sync/upload y aplica el ACK con POST /sync/status.
      */
     fun buildAndSavePackage(c: Context, installationId: String): String? {
+        // Avisos AE/AS que no se pudieron encolar se reintentan en
+        // orden (AE antes que su AS) antes de construir el paquete.
+        try { flushAttendanceRetries(c) } catch (_: Exception) { }
         // M14: avisos de nómina que no se pudieron encolar al pagar se
         // reintentan antes de construir cada paquete.
         try { flushPayrollNoticeRetries(c) } catch (_: Exception) { }
@@ -1460,19 +1644,114 @@ object SeneSync {
             "TUR" to shiftId, "ESP" to SeneSyncCore.money(expected),
             counted?.let { "CON" to SeneSyncCore.money(it) }))
 
-    /** Entrada de asistencia: EMP, H=HH:mm, TUR=turno.
-     * TAR=minutos de retardo al iniciar el turno (solo si llegó tarde:
-     * lo que la hora real pasa de la hora de entrada más la tolerancia). */
-    fun emitAttendanceIn(c: Context, employeeId: String, shiftId: String, ts: Long, lateMinutes: Int = 0): String? =
-        emit(c, SeneSyncCore.T_ATTENDANCE_IN, ts, listOfNotNull(
+    /**
+     * Aviso de asistencia con reintento persistente (nómina
+     * 2026-12-27, decisión del dueño 4): AE y AS no se pierden si
+     * encolar falla. El aviso se anota en una lista ordenada y se
+     * intenta encolar en ese orden: un AS nunca se encola antes que
+     * un AE anterior que sigue sin encolar. La clave
+     * tipo|trabajador|hora hace el reintento idempotente: si ese
+     * aviso ya se encoló, no se duplica. Devuelve la clave si quedó
+     * encolado (o ya estaba), null si sigue en la lista de espera.
+     */
+    @Synchronized
+    private fun queueAttendanceNotice(
+        c: Context, type: String, employeeId: String, shiftId: String,
+        ts: Long, lateMinutes: Int, reason: String
+    ): String? {
+        val key = type + "|" + employeeId + "|" + ts
+        val sent = attendanceSentKeys(c)
+        if (key in sent) return key
+        val retries = attendanceRetries(c).toMutableList()
+        if (retries.none { it.optString("key") == key }) {
+            retries.add(JSONObject()
+                .put("key", key).put("type", type).put("emp", employeeId)
+                .put("shift", shiftId).put("ts", ts)
+                .put("late", lateMinutes).put("reason", reason))
+            if (!saveAttendanceRetries(c, retries)) {
+                // Ni siquiera se pudo anotar el reintento: intentar
+                // encolar directo como último recurso.
+                val line = emitAttendanceLine(c, type, employeeId, shiftId, ts, lateMinutes, reason)
+                if (line != null) markAttendanceSent(c, key)
+                return line?.let { key }
+            }
+        }
+        flushAttendanceRetries(c)
+        return if (key in attendanceSentKeys(c)) key else null
+    }
+
+    private fun emitAttendanceLine(
+        c: Context, type: String, employeeId: String, shiftId: String,
+        ts: Long, lateMinutes: Int, reason: String
+    ): String? = if (type == SeneSyncCore.T_ATTENDANCE_IN) {
+        emit(c, type, ts, listOfNotNull(
             "EMP" to employeeId, "H" to SeneSyncCore.hourMinute(ts), "TUR" to shiftId,
             if (lateMinutes > 0) "TAR" to lateMinutes.toString() else null))
-
-    /** Salida de asistencia: EMP, H=HH:mm, TUR=turno, MOT=motivo de cierre. */
-    fun emitAttendanceOut(c: Context, employeeId: String, shiftId: String, ts: Long, reason: String = ""): String? =
-        emit(c, SeneSyncCore.T_ATTENDANCE_OUT, ts, listOf(
+    } else {
+        emit(c, type, ts, listOf(
             "EMP" to employeeId, "H" to SeneSyncCore.hourMinute(ts),
             "TUR" to shiftId, "MOT" to reason))
+    }
+
+    private fun attendanceRetries(c: Context): List<JSONObject> = try {
+        val a = JSONArray(prefs(c).getString(KEY_ATTENDANCE_RETRIES, "[]") ?: "[]")
+        buildList { for (i in 0 until a.length()) a.optJSONObject(i)?.let { add(it) } }
+    } catch (_: Exception) { emptyList() }
+
+    private fun saveAttendanceRetries(c: Context, items: List<JSONObject>): Boolean {
+        val a = JSONArray(); items.forEach { a.put(it) }
+        return prefs(c).edit().putString(KEY_ATTENDANCE_RETRIES, a.toString()).commit()
+    }
+
+    private fun attendanceSentKeys(c: Context): List<String> = try {
+        val a = JSONArray(prefs(c).getString(KEY_ATTENDANCE_SENT, "[]") ?: "[]")
+        List(a.length()) { a.optString(it) }.filter { it.isNotBlank() }
+    } catch (_: Exception) { emptyList() }
+
+    private fun markAttendanceSent(c: Context, key: String) {
+        val kept = (attendanceSentKeys(c) + key).distinct().takeLast(500)
+        val a = JSONArray(); kept.forEach { a.put(it) }
+        prefs(c).edit().putString(KEY_ATTENDANCE_SENT, a.toString()).commit()
+    }
+
+    /**
+     * Reintenta encolar los avisos AE/AS guardados, EN ORDEN: si uno
+     * no se puede encolar, los siguientes esperan (un AS no adelanta
+     * a su AE). Se llama al construir cada paquete y al emitir.
+     */
+    @Synchronized
+    fun flushAttendanceRetries(c: Context) {
+        var retries = attendanceRetries(c)
+        while (retries.isNotEmpty()) {
+            val first = retries.first()
+            val key = first.optString("key")
+            if (key in attendanceSentKeys(c)) {
+                retries = retries.drop(1)
+                saveAttendanceRetries(c, retries)
+                continue
+            }
+            val line = emitAttendanceLine(
+                c, first.optString("type"), first.optString("emp"),
+                first.optString("shift"), first.optLong("ts"),
+                first.optInt("late"), first.optString("reason"))
+            if (line == null) break
+            markAttendanceSent(c, key)
+            retries = retries.drop(1)
+            saveAttendanceRetries(c, retries)
+        }
+    }
+
+    /** Entrada de asistencia: EMP, H=HH:mm, TUR=turno.
+     * TAR=minutos de retardo al iniciar el turno (solo si llegó tarde:
+     * lo que la hora real pasa de la hora de entrada más la tolerancia).
+     * Con reintento persistente e idempotente (ver queueAttendanceNotice). */
+    fun emitAttendanceIn(c: Context, employeeId: String, shiftId: String, ts: Long, lateMinutes: Int = 0): String? =
+        queueAttendanceNotice(c, SeneSyncCore.T_ATTENDANCE_IN, employeeId, shiftId, ts, lateMinutes, "")
+
+    /** Salida de asistencia: EMP, H=HH:mm, TUR=turno, MOT=motivo de cierre.
+     * Con reintento persistente e idempotente, detrás de su AE. */
+    fun emitAttendanceOut(c: Context, employeeId: String, shiftId: String, ts: Long, reason: String = ""): String? =
+        queueAttendanceNotice(c, SeneSyncCore.T_ATTENDANCE_OUT, employeeId, shiftId, ts, 0, reason)
 
     /** Préstamo a trabajador: D=id del registro, EMP, IMP, M=motivo. */
     fun emitLoan(c: Context, entryId: String, employeeId: String, amountCents: Long, reason: String): String? {
@@ -1597,8 +1876,24 @@ object SeneSync {
         // que SeneAdmin leería como 1970 y contaría todo como falta.
         val created = EmployeePayroll.effectiveCreatedAt(c, cfg)
             ?: cfg.createdAt.takeIf { it > 0L } ?: now
+        val baseFields = SeneSyncCore.workerProfileFields(
+            profile.id, profile.name, profile.phone, cfg.weeklySalaryCents, cfg.payDay,
+            cfg.dailyHours, cfg.workDaysOfWeek, created, profile.role)
+        // VER es la versión de LOS DATOS, no de la emisión: reemitir
+        // el mismo perfil al iniciar turno lleva la misma versión y
+        // no pisa una edición más nueva de SeneAdmin. Solo sube
+        // cuando los datos cambiaron en este teléfono (huella nueva)
+        // o la primera vez que se emite.
+        val fingerprint = SeneSyncCore.profileFingerprint(baseFields)
+        val stored = EmployeePayroll.profileVersion(c, profile.id)
+        val version = when {
+            stored == null -> now
+            stored.second == fingerprint -> stored.first
+            else -> maxOf(now, stored.first + 1)
+        }
+        EmployeePayroll.storeProfileVersion(c, profile.id, version, fingerprint)
         return emit(c, SeneSyncCore.T_WORKER_PROFILE, now, SeneSyncCore.workerProfileFields(
             profile.id, profile.name, profile.phone, cfg.weeklySalaryCents, cfg.payDay,
-            cfg.dailyHours, cfg.workDaysOfWeek, created, profile.role))
+            cfg.dailyHours, cfg.workDaysOfWeek, created, profile.role, version))
     }
 }

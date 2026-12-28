@@ -9,14 +9,13 @@ android {
         // A13 (auditoría 2026-12-27): la versión empezó en 3.0.0 y sube
         // de 1 en 1 con contador propio de VENTAS (regla del dueño).
         // El código traía 1 / 1.0, que no dice qué copia tiene cada
-        // teléfono ni permite actualizar en orden. La página de
-        // descarga ya publica 3.0.8, así que esta entrega es el
-        // siguiente paso: 3.0.9, sin retroceder. El código numérico
+        // teléfono ni permite actualizar en orden. El código numérico
         // se forma con la misma cuenta (mayor*10000 + menor*100 +
-        // paso) para que siempre suba: 3.0.9 = 30009, la siguiente 3.0.10 = 30010.
+        // paso) para que siempre suba: 3.0.9 = 30009, esta entrega
+        // de correcciones de nómina (2026-12-27) es 3.0.10 = 30010.
         // Cada entrega a teléfonos sube el último número de 1 en 1.
-        versionCode = 30009
-        versionName = "3.0.9"
+        versionCode = 30010
+        versionName = "3.0.10"
     }
     buildTypes {
         // A10: la APK que se entrega se compila en release, sin
