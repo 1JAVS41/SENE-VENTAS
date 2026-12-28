@@ -5,10 +5,12 @@ import org.junit.Test
 import java.util.Calendar
 
 /**
- * Neto al pagar alineado con SeneAdmin (dueño 2026-12-01): devengado
- * por minutos realmente trabajados menos descuentos, en orden faltas
- * → cierre anticipado → préstamo → consumo, con el total de
- * descuentos topado al 50% del devengado. Lo que no cupo de préstamo
+ * Neto al pagar alineado con SeneAdmin (dueño 2026-12-01;
+ * corrección 2026-12-27): devengado por minutos realmente
+ * trabajados menos préstamos y consumos aprobados, con el total
+ * topado al 50% del devengado. Falta, retardo y salida anticipada
+ * ya redujeron el devengado y no se restan otra vez ni ocupan el
+ * tope. Lo que no cupo de préstamo
  * o consumo NO se descuenta y NO pasa a la siguiente semana (dueño
  * 2026-12-01): al pagar el sábado el ciclo queda cerrado y el
  * siguiente empieza en cero. El arrastre (carry-over F-14) se quitó
@@ -85,7 +87,7 @@ class NetPayrollTest {
         )
 
     @Test
-    fun casoA_soloLunesCompleto_neto20834() {
+    fun casoA_soloLunesCompleto_neto41667() {
         // CASO A (Mónica, fixture compartido con SeneAdmin): perfil
         // creado el martes 01/12, solo el lunes 30/11 completo
         // (9:00-17:00), nómina el viernes 04/12 al mediodía, sin
@@ -94,18 +96,18 @@ class NetPayrollTest {
         // registro valen $0, no se cuentan como días completos).
         // Faltas (desde lo más tarde entre la creación, mar 01/12, y
         // el primer turno, lun 30/11, hasta ayer): mar 01, mié 02 y
-        // jue 03 = 3 x $416.67 = $1,250.01. Tope: 50% de $416.67 =
-        // $208.33. Neto: $416.67 - $208.33 = $208.34. SeneAdmin da lo
-        // mismo (mismo devengado, mismo tope, mismas 3 faltas).
+        // jue 03 = 3. Nómina 2026-12-27: la falta ya redujo el bruto
+        // (esos días valen $0) y NO se resta otra vez ni ocupa el
+        // tope del 50%. Neto: $416.67.
         val created = at(2026, Calendar.DECEMBER, 1, 10, 0)
         val attendance = listOf(fullDay("2026-11-30", 2026, Calendar.NOVEMBER, 30))
         val result = net(attendance, createdAt = created)
         assertEquals(41667L, result.grossCents)
         assertEquals(3, result.absenceCount)
         assertEquals(125001L, EmployeePayroll.absenceDeductionCents(weeklySalaryCents, workDays, 3))
-        assertEquals(20833L, result.absenceCents)
+        assertEquals(0L, result.absenceCents)
         assertEquals(0L, result.earlyExitCents)
-        assertEquals(20834L, result.netCents)
+        assertEquals(41667L, result.netCents)
     }
 
     @Test
@@ -143,16 +145,17 @@ class NetPayrollTest {
         assertEquals(41667L, result.grossCents)
         assertEquals(0L, result.earlyExitMinutes)
         assertEquals(0L, result.earlyExitCents)
-        assertEquals(20834L, result.netCents)
+        assertEquals(41667L, result.netCents)
     }
 
     @Test
-    fun diaCorto4hDescuentoPorDia() {
+    fun diaCorto4hSinDescuentoExtra() {
         // Lunes a miércoles completos, jueves 03/12 solo 4 h
         // (9:00-13:00) y cerrado. El jueves vale 4 h = $208.33 y
-        // faltan 240 minutos = $208.33 de cierre anticipado
-        // (redondeo por día). Sin faltas. Devengado 3 x $416.67 +
-        // $208.33 = $1,458.34. Neto $1,458.34 - $208.33 = $1,250.01.
+        // faltan 240 minutos (información). Sin faltas. Devengado
+        // 3 x $416.67 + $208.33 = $1,458.34. Nómina 2026-12-27: la
+        // salida anticipada ya redujo el bruto y no se resta otra
+        // vez. Neto $1,458.34.
         val created = at(2026, Calendar.NOVEMBER, 28, 10, 0)
         val attendance = listOf(
             fullDay("2026-11-30", 2026, Calendar.NOVEMBER, 30),
@@ -164,8 +167,8 @@ class NetPayrollTest {
         assertEquals(145834L, result.grossCents)
         assertEquals(0, result.absenceCount)
         assertEquals(240L, result.earlyExitMinutes)
-        assertEquals(20833L, result.earlyExitCents)
-        assertEquals(125001L, result.netCents)
+        assertEquals(0L, result.earlyExitCents)
+        assertEquals(145834L, result.netCents)
     }
 
     @Test
@@ -278,14 +281,15 @@ class NetPayrollTest {
     }
 
     @Test
-    fun ordenDeDescuentosFaltasCierrePrestamoConsumo() {
+    fun ordenDeDescuentosPrestamoConsumo() {
         // Lunes y martes completos, miércoles 02/12 corto (4 h),
         // préstamo de $500.00 y consumo de $300.00, nómina el jueves
         // 03/12 al mediodía. Devengado: 2 días completos + 4 h =
-        // $1,041.67. Tope $520.83. Orden: cierre $208.33, préstamo
-        // solo $312.50 (lo que queda del tope), consumo $0. Neto
-        // $520.84. El préstamo deja $187.50 sin descontar y el
-        // consumo $300.00: nada de eso pasa a la siguiente semana.
+        // $1,041.67. Tope $520.83, solo para préstamo y consumo (la
+        // salida anticipada ya redujo el bruto, nómina 2026-12-27).
+        // Préstamo $500.00 entero, consumo $20.83. Neto $520.84.
+        // El consumo deja $279.17 sin descontar: no pasa a la
+        // siguiente semana y queda visible como lo que no cupo.
         val created = at(2026, Calendar.NOVEMBER, 28, 10, 0)
         val now = at(2026, Calendar.DECEMBER, 3, 12, 0)
         val attendance = listOf(
@@ -299,12 +303,12 @@ class NetPayrollTest {
         )
         val result = net(attendance, entries, createdAt = created, now = now)
         assertEquals(104167L, result.grossCents)
-        assertEquals(20833L, result.earlyExitCents)
-        assertEquals(31250L, result.loanCents)
-        assertEquals(0L, result.consumptionCents)
+        assertEquals(0L, result.earlyExitCents)
+        assertEquals(50000L, result.loanCents)
+        assertEquals(2083L, result.consumptionCents)
         assertEquals(52084L, result.netCents)
-        assertEquals(18750L, result.loanRawCents - result.loanCents)
-        assertEquals(30000L, result.consumptionRawCents - result.consumptionCents)
+        assertEquals(0L, result.loanRawCents - result.loanCents)
+        assertEquals(27917L, result.consumptionRawCents - result.consumptionCents)
     }
 
     @Test
@@ -320,16 +324,15 @@ class NetPayrollTest {
     fun horasExtraNoSumanMasQueUnDia() {
         // Caso A, pero el lunes trabajó 10 h (9:00-19:00): las 2 h
         // de más no se pagan aparte; el día vale como mucho un día
-        // de sueldo, $416.67. Las faltas (mar, mié, jue = 3) se
-        // topan en el 50%: neto $208.34, igual que el caso A. Con la
-        // base vieja por días transcurridos el devengado era
-        // $2,187.50 y el neto $1,093.75.
+        // de sueldo, $416.67. Las faltas (mar, mié, jue = 3) ya
+        // redujeron el bruto y no se restan otra vez (2026-12-27):
+        // neto $416.67, igual que el caso A.
         val created = at(2026, Calendar.NOVEMBER, 28, 10, 0)
         val attendance = listOf(record("2026-11-30", at(2026, Calendar.NOVEMBER, 30, 9, 0), at(2026, Calendar.NOVEMBER, 30, 19, 0)))
         val result = net(attendance, createdAt = created)
         assertEquals(41667L, result.grossCents)
         assertEquals(3, result.absenceCount)
-        assertEquals(20834L, result.netCents)
+        assertEquals(41667L, result.netCents)
     }
 
     @Test
@@ -338,9 +341,9 @@ class NetPayrollTest {
         // (8:00-10:00) y abrió otro a las 11:00; son las 12:00. El
         // viernes vale sus 3 h trabajadas hasta ahora = $156.25
         // (redondeo por día sobre las 3 h juntas). Devengado
-        // $416.67 + $156.25 = $572.92. Faltas mar, mié, jue = 3,
-        // topadas en el 50% ($286.46). Neto $286.46. El turno
-        // abierto del viernes no genera cierre anticipado.
+        // $416.67 + $156.25 = $572.92. Faltas mar, mié, jue = 3, ya
+        // reflejadas en el bruto (2026-12-27). Neto $572.92. El
+        // turno abierto del viernes no genera cierre anticipado.
         val created = at(2026, Calendar.NOVEMBER, 28, 10, 0)
         val attendance = listOf(
             fullDay("2026-11-30", 2026, Calendar.NOVEMBER, 30),
@@ -351,7 +354,7 @@ class NetPayrollTest {
         assertEquals(57292L, result.grossCents)
         assertEquals(3, result.absenceCount)
         assertEquals(0L, result.earlyExitMinutes)
-        assertEquals(28646L, result.netCents)
+        assertEquals(57292L, result.netCents)
     }
 
     @Test
@@ -395,7 +398,7 @@ class NetPayrollTest {
     }
 
     @Test
-    fun soloLunesSabado_prestamo500NoCabe_neto20834SinArrastre() {
+    fun soloLunesSabado_prestamo500SeRecortaAlTope_neto20834SinArrastre() {
         // Mismo fixture, pero solo el lunes 30/11 completo; nómina
         // el sábado 05/12 a las 18:00, después del cierre.
         // Devengado $416.67. Faltas según la regla nueva (desde lo
@@ -406,13 +409,12 @@ class NetPayrollTest {
         // desde el día de creación, y ahora las dos dicen 4.
         // El sábado 05/12 es hoy y no se cuenta como falta (igual
         // que antes, regla sin tocar); si se evaluara el domingo
-        // 06/12, el sábado sí contaría y serían 5 faltas, pero el
-        // neto no cambia: el tope ya limita.
-        // Tope 50% de $416.67 = $208.33: las faltas se comen todo
-        // el tope y el préstamo se descuenta $0. Neto $416.67 -
-        // $208.33 = $208.34. Los $500.00 del préstamo NO pasan a la
-        // siguiente semana: quedan fuera de la nómina, sin deuda
-        // pendiente, y el ciclo siguiente empieza en cero.
+        // 06/12, el sábado sí contaría y serían 5 faltas.
+        // Nómina 2026-12-27: las faltas ya redujeron el bruto y no
+        // ocupan el tope. Tope 50% de $416.67 = $208.33 para el
+        // préstamo: se descuentan $208.33. Neto $416.67 - $208.33 =
+        // $208.34. Los $291.67 que no cupieron NO pasan a la
+        // siguiente semana: quedan fuera, visibles, sin deuda.
         val created = at(2026, Calendar.DECEMBER, 1, 10, 0)
         val now = at(2026, Calendar.DECEMBER, 5, 18, 0)
         val attendance = listOf(fullDay("2026-11-30", 2026, Calendar.NOVEMBER, 30))
@@ -420,11 +422,11 @@ class NetPayrollTest {
         val result = net(attendance, entries, createdAt = created, now = now)
         assertEquals(41667L, result.grossCents)
         assertEquals(4, result.absenceCount)
-        assertEquals(20833L, result.absenceCents)
+        assertEquals(0L, result.absenceCents)
         assertEquals(50000L, result.loanRawCents)
-        assertEquals(0L, result.loanCents)
+        assertEquals(20833L, result.loanCents)
         assertEquals(20834L, result.netCents)
-        assertEquals(50000L, result.loanRawCents - result.loanCents)
+        assertEquals(29167L, result.loanRawCents - result.loanCents)
     }
 
     @Test
@@ -462,11 +464,13 @@ class NetPayrollTest {
     fun diaDeVacacionesOPermisoNoEsFalta() {
         // Perfil creado el sábado 28/11; trabaja lun 30/11, mar 01/12 y
         // mié 02/12 completos; el jueves 03/12 no trabaja. Nómina el
-        // viernes 04/12 al mediodía. Sin tiempo libre: 1 falta (jueves)
-        // = $416.67 de descuento; neto $1,250.01 - $416.67 = $833.34.
-        // Con el jueves aprobado (vacaciones o permiso): NO es falta
-        // (decisión del dueño 2026-12-01) y no se descuenta nada por
-        // ese día: el día simplemente no se paga (no devenga nada).
+        // viernes 04/12 al mediodía. Sin tiempo libre: 1 falta
+        // (jueves). Nómina 2026-12-27: la falta ya redujo el bruto
+        // (ese día vale $0) y no se descuenta otra vez: neto
+        // $1,250.01. Con el jueves aprobado (vacaciones o permiso):
+        // NO es falta (decisión del dueño 2026-12-01) y el neto es
+        // el mismo $1,250.01 sin goce: faltar y permiso sin goce ya
+        // cuestan lo mismo, el día no ganado.
         val created = at(2026, Calendar.NOVEMBER, 28, 10, 0)
         val attendance = listOf(
             fullDay("2026-11-30", 2026, Calendar.NOVEMBER, 30),
@@ -476,8 +480,8 @@ class NetPayrollTest {
         val sinTiempoLibre = net(attendance, createdAt = created)
         assertEquals(3 * 41667L, sinTiempoLibre.grossCents)
         assertEquals(1, sinTiempoLibre.absenceCount)
-        assertEquals(41667L, sinTiempoLibre.absenceCents)
-        assertEquals(83334L, sinTiempoLibre.netCents)
+        assertEquals(0L, sinTiempoLibre.absenceCents)
+        assertEquals(125001L, sinTiempoLibre.netCents)
         val conPermiso = net(attendance, createdAt = created, timeOffDates = setOf("2026-12-03"))
         assertEquals(3 * 41667L, conPermiso.grossCents)
         assertEquals(0, conPermiso.absenceCount)

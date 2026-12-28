@@ -18,16 +18,18 @@ class Auditoria20261227V1Test {
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
 
-    // A5: el disponible resta faltas y salidas antes que lo comprometido.
+    // Nómina 2026-12-27 (decisión del dueño 1 y 7): el disponible es
+    // 50% de lo devengado menos lo comprometido. La falta ya redujo
+    // lo devengado: no se resta otra vez ni ocupa el tope.
     @Test
-    fun disponibleRestaFaltasYSalidas() {
-        // Devengado $1,250.00, falta $416.67: 50% = $625.00,
-        // menos la falta quedan $208.33 disponibles.
-        assertEquals(20833L, EmployeePayroll.availableCents(125000L, 0L, 41667L, 0L))
-        // Con $100.00 ya comprometidos quedan $108.33.
-        assertEquals(10833L, EmployeePayroll.availableCents(125000L, 10000L, 41667L, 0L))
-        // Las faltas nunca pasan del 50%: disponible no baja de cero.
-        assertEquals(0L, EmployeePayroll.availableCents(10000L, 0L, 90000L, 0L))
+    fun disponibleSinDobleDescuentoDeFalta() {
+        // Devengado $1,250.00 (ya con la falta reflejada): 50% =
+        // $625.00 disponibles.
+        assertEquals(62500L, EmployeePayroll.availableCents(125000L, 0L))
+        // Con $100.00 ya comprometidos quedan $525.00.
+        assertEquals(52500L, EmployeePayroll.availableCents(125000L, 10000L))
+        // Nunca baja de cero.
+        assertEquals(0L, EmployeePayroll.availableCents(10000L, 90000L))
     }
 
     // A1: la venta libre viaja como LIBn con nombre y centavos.
@@ -126,10 +128,12 @@ class Auditoria20261227V1Test {
         assertTrue(WorkerTimeOffCore.diasCubiertos(listOf(periodo)).size > 366)
     }
 
-    // M15: turno abierto olvidado no acredita el día completo;
-    // turno nocturno en curso sí acredita sus minutos.
+    // Nómina 2026-12-27 (decisión del dueño 2): turno olvidado
+    // acredita hasta el tope de jornada del día (día completo
+    // máximo), sin descuento extra y sin acreditar varios días;
+    // turno nocturno en curso acredita sus minutos.
     @Test
-    fun turnoOlvidadoNoAcreditaDiaCompleto() {
+    fun turnoOlvidadoAcreditaDiaCompleto() {
         val periodStart = at(2026, 11, 28, 0)
         val salary = 250000L
         // Entró el lunes 30/11 08:00 y nunca cerró; hoy es viernes 04/12.
@@ -139,7 +143,7 @@ class Auditoria20261227V1Test {
         val earnedOlvidado = EmployeePayroll.earnedSoFarCents(
             salary, 6, 8, "emp1", olvidado, periodStart, at(2026, 12, 4, 10)
         )
-        assertEquals(0L, earnedOlvidado)
+        assertEquals(41667L, earnedOlvidado)
         // Turno nocturno en curso: entró hoy 22:00, son las 23:00.
         val nocturno = listOf(
             EmployeePayroll.Attendance("emp1", "2026-12-04", at(2026, 12, 4, 22), 0L)

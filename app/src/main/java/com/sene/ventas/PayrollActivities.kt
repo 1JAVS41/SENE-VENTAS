@@ -186,6 +186,9 @@ class PayrollEmployeeActivity:FragmentActivity(){
   EmployeePayroll.pendingPayrolls(this,employeeId).forEach{pend->
    root.addView(payText("NÓMINA PENDIENTE DE PAGO\nPeriodo terminado el "+pend.periodKey+"\nSueldo ganado: "+EmployeePayroll.money(pend.breakdown.grossCents)+"\nDescuentos: "+EmployeePayroll.money(pend.breakdown.absenceCents+pend.breakdown.earlyExitCents+pend.breakdown.loanCents+pend.breakdown.consumptionCents)+"\nTOTAL PENDIENTE: "+EmployeePayroll.money(pend.breakdown.netCents)+"\nEl patrón aún no confirma el pago.",20f,true))
   }
+  EmployeePayroll.payrollDiscrepancies(this,employeeId).forEach{(period,text)->
+   root.addView(payText("DIFERENCIA EN EL PAGO DEL PERIODO "+period+"\n"+text,18f,true))
+  }
   val abs=netPay.absenceCount;val absenceDeduction=netPay.absenceCents
   val earlyMinutes=netPay.earlyExitMinutes;val earlyDeduction=netPay.earlyExitCents
   val consumption=netPay.consumptionCents;val loans=netPay.loanCents;val net=netPay.netCents
@@ -193,7 +196,7 @@ class PayrollEmployeeActivity:FragmentActivity(){
   val rest=(Calendar.SUNDAY..Calendar.SATURDAY).filter{it !in cfg.workDaysOfWeek}.joinToString(", "){dayName(it)}
   root.addView(payText("SUELDO GANADO ESTA SEMANA\n"+EmployeePayroll.money(netPay.grossCents),22f,true))
   root.addView(payText("DÍAS LABORABLES: $work\nDESCANSOS: "+rest.ifBlank{"Ninguno"}+"\nDía de pago: "+dayName(cfg.payDay)))
-  root.addView(payText("Faltas: $abs\nDescuento por faltas: "+EmployeePayroll.money(absenceDeduction)+"\nSalidas anticipadas: $earlyMinutes minutos\nDescuento por salidas anticipadas: "+EmployeePayroll.money(earlyDeduction)+"\nConsumos que se descuentan: "+EmployeePayroll.money(consumption)+"\nPréstamos que se descuentan: "+EmployeePayroll.money(loans)))
+  root.addView(payText("Faltas: $abs (ese tiempo no se ganó; no se descuenta otra vez)\nSalidas anticipadas: $earlyMinutes minutos (ya vale menos el día; sin descuento extra)\nConsumos que se descuentan: "+EmployeePayroll.money(consumption)+"\nPréstamos que se descuentan: "+EmployeePayroll.money(loans)))
   if(netPay.pendingLoanCents>0L)root.addView(payText("PRÉSTAMOS EN ESPERA DE AUTORIZACIÓN\n"+EmployeePayroll.money(netPay.pendingLoanCents)+"\nNo se descuentan hasta que el patrón los autorice, y el dinero tampoco se entrega hasta entonces. Revísalos en MIS SOLICITUDES."))
   if(netPay.pendingConsumptionCents>0L)root.addView(payText("CONSUMOS EN ESPERA DE AUTORIZACIÓN\n"+EmployeePayroll.money(netPay.pendingConsumptionCents)+"\nNo se descuentan hasta que el patrón los autorice. Revísalos en MIS SOLICITUDES."))
   val notDiscounted=netPay.loanRawCents+netPay.consumptionRawCents-netPay.loanCents-netPay.consumptionCents
@@ -345,7 +348,10 @@ class PayrollAdminActivity:FragmentActivity(){
    val cons=netPay.consumptionCents;val loans=netPay.loanCents
    val cap=EmployeePayroll.capacity(this,selectedId);val net=netPay.netCents
    root.addView(payText("RESUMEN DEL PERIODO · "+profile.name,17f,true))
-   root.addView(payText("Sueldo ganado esta semana: "+EmployeePayroll.money(netPay.grossCents)+"\nFaltas: $abs · Descuento: "+EmployeePayroll.money(absenceDeduction)+"\nSalidas anticipadas: $earlyMinutes minutos · Descuento: "+EmployeePayroll.money(earlyDeduction)+"\nConsumos que se descuentan: "+EmployeePayroll.money(cons)+"\nPréstamos que se descuentan: "+EmployeePayroll.money(loans)+"\nTotal descuentos: "+EmployeePayroll.money(absenceDeduction+earlyDeduction+cons+loans)+"\nNeto estimado: "+EmployeePayroll.money(net),17f,true))
+   root.addView(payText("Sueldo ganado esta semana: "+EmployeePayroll.money(netPay.grossCents)+"\nFaltas: $abs (tiempo no ganado; sin descuento extra)\nSalidas anticipadas: $earlyMinutes minutos (día corto ya vale menos)\nConsumos que se descuentan: "+EmployeePayroll.money(cons)+"\nPréstamos que se descuentan: "+EmployeePayroll.money(loans)+"\nTotal descuentos: "+EmployeePayroll.money(absenceDeduction+earlyDeduction+cons+loans)+"\nNeto estimado: "+EmployeePayroll.money(net),17f,true))
+   EmployeePayroll.payrollDiscrepancies(this,selectedId).forEach{(period,text)->
+    root.addView(payText("DIFERENCIA EN EL PAGO DEL PERIODO "+period+"\n"+text,17f,true))
+   }
    if(netPay.pendingLoanCents>0L)root.addView(payText("PRÉSTAMOS EN ESPERA DE AUTORIZACIÓN: "+EmployeePayroll.money(netPay.pendingLoanCents)+"\nNo se descuentan hasta que los autorices en SeneAdmin, y el dinero tampoco sale de caja hasta entonces.",17f,true))
    if(netPay.pendingConsumptionCents>0L)root.addView(payText("CONSUMOS EN ESPERA DE AUTORIZACIÓN: "+EmployeePayroll.money(netPay.pendingConsumptionCents)+"\nNo se descuentan hasta que los autorices en SeneAdmin.",17f,true))
    val notDiscounted=netPay.loanRawCents+netPay.consumptionRawCents-netPay.loanCents-netPay.consumptionCents
@@ -365,7 +371,7 @@ class PayrollAdminActivity:FragmentActivity(){
    // El botón solo sale cuando hay una nómina pendiente de pago: sin
    // pendiente no se puede liquidar la semana en curso por error.
    if(pendingToPay!=null){
-    root.addView(payButton("CONFIRMAR PAGO Y CERRAR PERIODO"){AlertDialog.Builder(this).setTitle("CONFIRMAR PAGO").setMessage("¿Ya se pagó a "+profile.name+"?"+payPeriodText+"\nSe marcarán como liquidados los consumos y préstamos autorizados de este periodo. Los préstamos y consumos en espera no se liquidan.").setPositiveButton("SÍ, YA SE PAGÓ"){_,_->val settleTs=pendingToPay.settleTs;val paid=EmployeePayroll.settlePayroll(this,selectedId,settleTs);if(paid!=null){val period=EmployeePayroll.payrollWeekEndKey(settleTs,cfg.payDay);SeneSync.emitPayroll(this,selectedId,period,paid.netCents);Toast.makeText(this,"Periodo liquidado.",Toast.LENGTH_LONG).show()}}.setNegativeButton("CANCELAR",null).show()})
+    root.addView(payButton("CONFIRMAR PAGO Y CERRAR PERIODO"){AlertDialog.Builder(this).setTitle("CONFIRMAR PAGO").setMessage("¿Ya se pagó a "+profile.name+"?"+payPeriodText+"\nSe marcarán como liquidados los consumos y préstamos autorizados de este periodo. Los préstamos y consumos en espera no se liquidan.").setPositiveButton("SÍ, YA SE PAGÓ"){_,_->val settleTs=pendingToPay.settleTs;val paid=EmployeePayroll.settlePayroll(this,selectedId,settleTs);if(paid!=null){val period=EmployeePayroll.payrollWeekEndKey(settleTs,cfg.payDay);SeneSync.emitPayroll(this,selectedId,period,paid.netCents);Toast.makeText(this,"Periodo liquidado.",Toast.LENGTH_LONG).show();drawEmployee(selectedId)}else{Toast.makeText(this,"Ese periodo ya estaba pagado o no se pudo liquidar. No se pagó otra vez.",Toast.LENGTH_LONG).show();drawEmployee(selectedId)}}.setNegativeButton("CANCELAR",null).show()})
    }
    }
   }
