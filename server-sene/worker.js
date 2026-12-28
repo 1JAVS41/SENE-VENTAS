@@ -206,6 +206,17 @@ async function getAmount(db, type) {
   return amount;
 }
 
+// Mes gratis de prueba (orden del propietario, 2026-12-28): cliente nuevo
+// activa 30 días en $0, una sola vez. La prueba queda amarrada al negocio,
+// al WhatsApp y al teléfono (installation_id): si cualquiera de los tres ya
+// activó una licencia o ya usó su prueba, la activación se cobra normal
+// ($299) y la renovación sigue $100. trial_used_at se marca al crear la
+// solicitud de prueba; si ese mismo negocio nunca activó y vuelve a pedir
+// (solicitud vencida de 48 h), sigue siendo su misma prueba, no otra.
+async function ensureTrialColumn(db) {
+  try { await db.prepare("ALTER TABLE businesses ADD COLUMN trial_used_at TEXT").run(); } catch {}
+}
+
 async function createRequest(request, env) {
   const body = await request.json();
   const type = body.type;
@@ -220,6 +231,7 @@ async function createRequest(request, env) {
   }
 
   const db = env.DB;
+  await ensureTrialColumn(db);
   const normalized = normalizeName(businessName);
   let business = await db.prepare(
     "SELECT * FROM businesses WHERE business_name_normalized=?"
@@ -284,7 +296,15 @@ async function createRequest(request, env) {
     ]);
   }
 
-  const amount = await getAmount(db, type);
+  const priceAmount = await getAmount(db, type);
+  let trial = false;
+  if (type === "activation" && !business?.activated_at) {
+    const prior = await db.prepare(
+      "SELECT id FROM businesses WHERE (whatsapp=? OR installation_id=?) AND (activated_at IS NOT NULL OR trial_used_at IS NOT NULL) AND id<>? LIMIT 1"
+    ).bind(phone, installationId, business?.id || "").first();
+    trial = !prior;
+  }
+  const amount = trial ? 0 : priceAmount;
   const requestId = crypto.randomUUID();
   const folio = "SENE-" + new Date().toISOString().slice(0, 10).replace(/-/g, "") + "-" + crypto.randomUUID().slice(0, 6).toUpperCase();
   const code = randomCode();
@@ -297,12 +317,12 @@ async function createRequest(request, env) {
   const statements = [];
   if (!business) {
     statements.push(db.prepare(
-      "INSERT INTO businesses (id,business_name,business_name_normalized,holder_name,whatsapp,installation_id,status,created_at,updated_at) VALUES (?,?,?,?,?,?, 'pending',?,?)"
-    ).bind(businessId, businessName, normalized, holder, phone, installationId, createdAt, createdAt));
+      "INSERT INTO businesses (id,business_name,business_name_normalized,holder_name,whatsapp,installation_id,status,created_at,updated_at,trial_used_at) VALUES (?,?,?,?,?,?, 'pending',?,?,?)"
+    ).bind(businessId, businessName, normalized, holder, phone, installationId, createdAt, createdAt, trial ? createdAt : null));
   } else {
     statements.push(db.prepare(
-      "UPDATE businesses SET holder_name=?,whatsapp=?,updated_at=? WHERE id=?"
-    ).bind(holder, phone, createdAt, businessId));
+      "UPDATE businesses SET holder_name=?,whatsapp=?,updated_at=?,trial_used_at=COALESCE(trial_used_at,?) WHERE id=?"
+    ).bind(holder, phone, createdAt, trial ? createdAt : null, businessId));
   }
   statements.push(db.prepare(
     "INSERT INTO activation_requests (id,folio,business_id,request_type,status,amount_cents,created_at,expires_at) VALUES (?,?,?,?,'pending',?,?,?)"
@@ -330,12 +350,13 @@ async function createRequest(request, env) {
   const message = [
     "📩 NUEVA SOLICITUD SERVER-SENE",
     "Folio: " + folio,
-    "Tipo: " + (type === "activation" ? "ACTIVACIÓN" : "RENOVACIÓN"),
+    "Tipo: " + (trial ? "ACTIVACIÓN · MES GRATIS DE PRUEBA" : type === "activation" ? "ACTIVACIÓN" : "RENOVACIÓN"),
     "Negocio: " + businessName,
     "Titular: " + holder,
     "WhatsApp: " + phone,
     "Importe: $" + pesos + " MXN",
-    "Código (entregar SOLO después de verificar el pago): " + code
+    trial ? "Código (prueba gratis: entregar el QR sin cobrar): " + code
+          : "Código (entregar SOLO después de verificar el pago): " + code
   ].join("\n");
 
   try {
@@ -359,7 +380,10 @@ async function createRequest(request, env) {
     folio,
     request_type: type,
     created_at: createdAt,
-    amount_cents: amount,
+    // GUARDIÁN exige amount_cents > 0: viaja el precio normal y la marca
+    // trial=true dice que esta activación es el mes gratis (sin cobro).
+    amount_cents: priceAmount,
+    trial,
     currency: "MXN",
     business_name: businessName,
     holder_name: holder,
@@ -374,7 +398,8 @@ async function createRequest(request, env) {
     amount_cents: amount,
     currency: "MXN",
     request_expires_at: expiresAt,
-    request_type: type
+    request_type: type,
+    trial
   }, 201);
 }
 
@@ -467,7 +492,10 @@ async function redeemCode(request, env) {
     folio: row.folio,
     request_type: row.request_type,
     created_at: row.created_at,
-    amount_cents: row.amount_cents,
+    // En la prueba gratis amount_cents es 0 y GUARDIÁN exige > 0: viaja el
+    // precio normal con trial=true; la licencia igual quedó activa 30 días.
+    amount_cents: row.amount_cents > 0 ? row.amount_cents : await getAmount(env.DB, row.request_type),
+    trial: row.amount_cents === 0,
     currency: "MXN",
     business_name: row.business_name,
     holder_name: row.holder_name,
